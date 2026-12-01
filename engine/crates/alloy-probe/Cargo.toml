@@ -1,0 +1,11 @@
+[package]
+name = "alloy-probe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+alloy-core.workspace = true
+alloy-proto.workspace = true
+alloy-net.workspace = true
+alloy-world.workspace = true

@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/alloy-core",
+    "crates/alloy-proto",
+    "crates/alloy-net",
+    "crates/alloy-world",
+    "crates/alloy-server",
+    "crates/alloy-jni",
+    "crates/alloy-probe",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.75"
+
+[workspace.dependencies]
+alloy-core = { path = "crates/alloy-core" }
+alloy-proto = { path = "crates/alloy-proto" }
+alloy-net = { path = "crates/alloy-net" }
+alloy-world = { path = "crates/alloy-world" }
+flate2 = "1.0"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
