@@ -11,6 +11,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const dir = process.argv[2] || '.workbuddy-ai/capture-evidence';
+const full = (process.argv.find((a) => a.startsWith('--full=')) || '').split('=')[1];
 const bin = readFileSync(join(dir, 'frames.bin'));
 const rows = readFileSync(join(dir, 'index.tsv'), 'utf8')
   .trim()
@@ -97,7 +98,7 @@ for (const r of rows) {
 
 for (const [name, info] of Object.entries(result)) {
   console.log(`${name}  (${info.entries.length} 项, ${info.bytes} B)`);
-  if (name === 'minecraft:dimension_type') {
+  if (name === 'minecraft:dimension_type' || name === full) {
     info.entries.forEach((e, i) => console.log(`    [${i}] ${e}`));
   } else {
     console.log(`    ${info.entries.slice(0, 6).join(', ')}${info.entries.length > 6 ? ' …' : ''}`);

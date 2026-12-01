@@ -7,3 +7,4 @@ license.workspace = true
 [dependencies]
 alloy-core.workspace = true
 alloy-proto.workspace = true
+flate2.workspace = true
