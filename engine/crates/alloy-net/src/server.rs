@@ -15,6 +15,7 @@ use alloy_proto::packets::{login as loginpkt, status};
 use alloy_proto::{ids, Flow, Stage, Writer};
 
 use crate::conn::{describe_error, describe_packet, Connection};
+use crate::lobby::{PeerInfo, PlayerRegistry};
 
 /// 协议版本（26.2）。
 pub const PROTOCOL_VERSION: i32 = 776;
@@ -61,11 +62,13 @@ impl LogLevel {
 pub fn run_server(addr: &str, provider: Arc<dyn WorldProvider>, log: LogLevel) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr)?;
     log.info(format!("[alloy] 监听 {addr}（protocol {PROTOCOL_VERSION}）"));
+    let registry = Arc::new(PlayerRegistry::new());
     let mut next_id = 1i32;
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
                 let provider = Arc::clone(&provider);
+                let registry = Arc::clone(&registry);
                 let peer = stream
                     .peer_addr()
                     .map(|a| a.to_string())
@@ -73,7 +76,9 @@ pub fn run_server(addr: &str, provider: Arc<dyn WorldProvider>, log: LogLevel) -
                 let player_id = next_id;
                 next_id += 1;
                 std::thread::spawn(move || {
-                    if let Err(e) = handle_connection(stream, provider, player_id, log) {
+                    if let Err(e) =
+                        handle_connection_with_registry(stream, provider, registry, player_id, log)
+                    {
                         log.info(format!("[alloy] {peer} 断开：{e}"));
                     }
                 });
@@ -84,10 +89,21 @@ pub fn run_server(addr: &str, provider: Arc<dyn WorldProvider>, log: LogLevel) -
     Ok(())
 }
 
-/// 处理一条连接，直到断开。
+/// 处理一条连接（单连接场景；不与他人同步，测试用）。
 pub fn handle_connection(
     stream: TcpStream,
     provider: Arc<dyn WorldProvider>,
+    player_id: i32,
+    log: LogLevel,
+) -> Result<(), String> {
+    handle_connection_with_registry(stream, provider, Arc::new(PlayerRegistry::new()), player_id, log)
+}
+
+/// 处理一条连接，直到断开。带在线玩家表，能与其他连接互相看见。
+pub fn handle_connection_with_registry(
+    stream: TcpStream,
+    provider: Arc<dyn WorldProvider>,
+    registry: Arc<PlayerRegistry>,
     player_id: i32,
     log: LogLevel,
 ) -> Result<(), String> {
@@ -154,7 +170,7 @@ pub fn handle_connection(
     log.info(format!("[alloy] {peer} 进入 play"));
 
     // ---------- 游戏 ----------
-    run_play(&mut conn, &provider, player_id, &name, uuid, log)
+    run_play(&mut conn, &provider, &registry, player_id, &name, uuid, log)
 }
 
 fn handle_status(
@@ -212,6 +228,9 @@ fn run_configuration(
                     }
                     ids::ID_SB_CFG_KEEP_ALIVE => {}
                     ids::ID_SB_CFG_PONG => {}
+                    ids::ID_SB_CFG_CLIENT_INFORMATION => {
+                        log.info("[alloy] 收到 client_information");
+                    }
                     other => log.info(format!("[alloy] 配置阶段收到未处理包 id={other}")),
                 }
             }
@@ -247,6 +266,7 @@ fn run_configuration(
 fn run_play(
     conn: &mut Connection<TcpStream>,
     provider: &Arc<dyn WorldProvider>,
+    registry: &Arc<PlayerRegistry>,
     player_id: i32,
     name: &str,
     uuid: Uuid,
@@ -259,6 +279,54 @@ fn run_play(
         conn.write_packet(&p).map_err(|e| describe_error(&e))?;
     }
 
+    // ---------- 进服同步 ----------
+    let (spawn_x, spawn_y, spawn_z) = provider.spawn_position();
+    let me = PeerInfo::new(player_id, name, uuid, (spawn_x, spawn_y, spawn_z));
+    let (inbox, existing) = registry.join(me.clone());
+    let view = provider.view_distance() as f64 * 16.0;
+
+    // 1) 自己：先在 tab 列表里出现（客户端要靠这条知道自己是谁）
+    let mut w = Writer::new();
+    playpkt::write_player_info_update(&mut w, playpkt::info_action::INITIAL, &[info_entry(&me)]);
+    conn.write_packet(w.as_slice()).map_err(|e| describe_error(&e))?;
+
+    // 2) 已经在线的其他人：补 player_info + 在视距内的补 add_entity
+    let mut spawned = 0usize;
+    for other in &existing {
+        let mut w = Writer::new();
+        playpkt::write_player_info_update(&mut w, playpkt::info_action::INITIAL, &[info_entry(other)]);
+        conn.write_packet(w.as_slice()).map_err(|e| describe_error(&e))?;
+
+        if within(other.pos, me.pos, view) {
+            let mut w = Writer::new();
+            write_add_player(&mut w, other);
+            conn.write_packet(w.as_slice()).map_err(|e| describe_error(&e))?;
+            spawned += 1;
+        }
+    }
+
+    // 3) 广播自己：别人要看到 tab 条目 + 世界里的实体
+    let mut info_pkt = Writer::new();
+    playpkt::write_player_info_update(&mut info_pkt, playpkt::info_action::INITIAL, &[info_entry(&me)]);
+    let info_pkt = info_pkt.into_vec();
+
+    let mut add_pkt = Writer::new();
+    write_add_player(&mut add_pkt, &me);
+    let add_pkt = add_pkt.into_vec();
+
+    for other in &existing {
+        if !within(other.pos, me.pos, view) {
+            continue;
+        }
+        registry.send_to(other.entity_id, &[info_pkt.clone(), add_pkt.clone()]);
+    }
+
+    log.info(format!(
+        "[alloy] {name} 进入世界（在线 {} 人，看到 {} 位其他玩家）",
+        registry.len(),
+        spawned
+    ));
+
     conn.stream_mut()
         .set_read_timeout(Some(Duration::from_millis(50)))
         .map_err(|e| format!("设置读超时失败：{e}"))?;
@@ -266,7 +334,65 @@ fn run_play(
     let mut last_keep_alive = Instant::now();
     let mut keep_alive_id: i64 = 1;
 
+    // 无论怎么退出，都要从在线表里摘掉并通知别人
+    let result = play_loop(
+        conn,
+        registry,
+        &me,
+        inbox,
+        &mut last_keep_alive,
+        &mut keep_alive_id,
+        log,
+    );
+    announce_leave(registry, &me, log);
+    result
+}
+
+/// 玩家离开：从表里摘掉、移除实体、移除 tab 条目。
+fn announce_leave(registry: &Arc<PlayerRegistry>, me: &PeerInfo, log: LogLevel) {
+    if registry.leave(me.entity_id).is_none() {
+        return; // 已经摘过了
+    }
+    let mut w = Writer::new();
+    playpkt::write_remove_entities(&mut w, &[me.entity_id]);
+    registry.broadcast_except(me.entity_id, w.into_vec());
+
+    let mut w = Writer::new();
+    playpkt::write_player_info_remove(&mut w, &[me.uuid]);
+    registry.broadcast_except(me.entity_id, w.into_vec());
+
+    let mut w = Writer::new();
+    playpkt::write_system_chat(
+        &mut w,
+        &format!(r#"{{"text":"{} 离开了游戏","color":"yellow"}}"#, me.name),
+        false,
+    );
+    registry.broadcast(w.into_vec());
+    log.info(format!("[alloy] {} 离开（在线 {} 人）", me.name, registry.len()));
+}
+
+/// play 阶段主循环：读客户端包 + 排空自己的收件箱。
+fn play_loop(
+    conn: &mut Connection<TcpStream>,
+    registry: &Arc<PlayerRegistry>,
+    me: &PeerInfo,
+    inbox: std::sync::mpsc::Receiver<Vec<u8>>,
+    last_keep_alive: &mut Instant,
+    keep_alive_id: &mut i64,
+    log: LogLevel,
+) -> Result<(), String> {
     loop {
+        // 先把自己收件箱里的东西发完（别的玩家发来的同步包）
+        loop {
+            match inbox.try_recv() {
+                Ok(packet) => conn.write_packet(&packet).map_err(|e| describe_error(&e))?,
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    return Err("收件箱已断开".into())
+                }
+            }
+        }
+
         match conn.read_packet() {
             Ok(body) => {
                 let id = first_varint(&body)?;
@@ -274,28 +400,33 @@ fn run_play(
                     ids::ID_SB_PLAY_ACCEPT_TELEPORTATION => {
                         let mut r = alloy_proto::Reader::new(&body[1..]);
                         let tid = r.varint().map_err(|e| e.to_string())?;
-                        log.info(format!("[alloy] {name} 确认传送 #{tid}"));
+                        log.info(format!("[alloy] {} 确认传送 #{tid}", me.name));
                     }
                     ids::ID_SB_PLAY_KEEP_ALIVE => {
                         let mut r = alloy_proto::Reader::new(&body[1..]);
                         let kid = r.i64().map_err(|e| e.to_string())?;
-                        log.info(format!("[alloy] {name} keep_alive 回应 {kid}"));
+                        log.info(format!("[alloy] {} keep_alive 回应 {kid}", me.name));
                     }
                     ids::ID_SB_PLAY_CHUNK_BATCH_RECEIVED => {
                         let mut r = alloy_proto::Reader::new(&body[1..]);
                         let desired = r.f32().map_err(|e| e.to_string())?;
-                        log.info(format!("[alloy] {name} 请求区块批次大小 {desired}"));
+                        log.info(format!("[alloy] {} 请求区块批次大小 {desired}", me.name));
+                    }
+                    ids::ID_SB_PLAY_MOVE_PLAYER_POS_ROT
+                    | ids::ID_SB_PLAY_MOVE_PLAYER_POS
+                    | ids::ID_SB_PLAY_MOVE_PLAYER_ROT
+                    | ids::ID_SB_PLAY_MOVE_PLAYER_STATUS_ONLY => {
+                        if let Some(mv) = parse_move(id, &body) {
+                            sync_movement(registry, me, mv);
+                        }
                     }
                     ids::ID_SB_PLAY_CLIENT_INFORMATION => {}
                     ids::ID_SB_PLAY_PLAYER_LOADED => {
-                        log.info(format!("[alloy] {name} 已加载出生区块"));
+                        log.info(format!("[alloy] {} 已加载出生区块", me.name));
                     }
-                    ids::ID_SB_PLAY_PONG => {}
-                    ids::ID_SB_PLAY_MOVE_PLAYER_POS_ROT => {}
+                    ids::ID_SB_PLAY_PONG | ids::ID_SB_PLAY_SWING => {}
                     other => {
-                        log.info(format!(
-                            "[alloy] {name} 收到未处理包 id=0x{other:02x}"
-                        ));
+                        log.info(format!("[alloy] {} 收到未处理包 id=0x{other:02x}", me.name));
                     }
                 }
             }
@@ -305,16 +436,148 @@ fn run_play(
                 {
                     if last_keep_alive.elapsed() >= Duration::from_secs(15) {
                         let mut w = Writer::new();
-                        playpkt::write_keep_alive(&mut w, keep_alive_id);
+                        playpkt::write_keep_alive(&mut w, *keep_alive_id);
                         conn.write_packet(w.as_slice()).map_err(|e| describe_error(&e))?;
-                        keep_alive_id += 1;
-                        last_keep_alive = Instant::now();
+                        *keep_alive_id += 1;
+                        *last_keep_alive = Instant::now();
                     }
                 }
                 other => return Err(describe_error(&other)),
             },
         }
     }
+}
+
+/// 一次移动更新的解析结果（缺省字段沿用旧值）。
+#[derive(Debug, Clone, Copy)]
+pub struct Movement {
+    pub pos: Option<(f64, f64, f64)>,
+    pub yaw: Option<f32>,
+    pub pitch: Option<f32>,
+    pub on_ground: bool,
+}
+
+/// 解析 4 种 `move_player` 变体。
+///
+/// 26.2 的字段序（javap 核对）：`Pos` = x,y,z(double) + flags(byte)；
+/// `PosRot` = x,y,z + yRot,xRot(float) + flags；`Rot` = yRot,xRot + flags；
+/// `StatusOnly` = flags。flags 的 bit0 = onGround，bit1 = horizontalCollision。
+pub fn parse_move(packet_id: i32, body: &[u8]) -> Option<Movement> {
+    let mut r = alloy_proto::Reader::new(&body[1..]);
+    let mut mv = Movement {
+        pos: None,
+        yaw: None,
+        pitch: None,
+        on_ground: false,
+    };
+    match packet_id {
+        ids::ID_SB_PLAY_MOVE_PLAYER_POS_ROT | ids::ID_SB_PLAY_MOVE_PLAYER_POS => {
+            let x = r.f64().ok()?;
+            let y = r.f64().ok()?;
+            let z = r.f64().ok()?;
+            mv.pos = Some((x, y, z));
+            if packet_id == ids::ID_SB_PLAY_MOVE_PLAYER_POS_ROT {
+                mv.yaw = Some(r.f32().ok()?);
+                mv.pitch = Some(r.f32().ok()?);
+            }
+            mv.on_ground = r.u8().ok()? & 0x01 != 0;
+        }
+        ids::ID_SB_PLAY_MOVE_PLAYER_ROT => {
+            mv.yaw = Some(r.f32().ok()?);
+            mv.pitch = Some(r.f32().ok()?);
+            mv.on_ground = r.u8().ok()? & 0x01 != 0;
+        }
+        ids::ID_SB_PLAY_MOVE_PLAYER_STATUS_ONLY => {
+            mv.on_ground = r.u8().ok()? & 0x01 != 0;
+        }
+        _ => return None,
+    }
+    Some(mv)
+}
+
+/// 把一次移动转发给其他玩家。
+///
+/// 位移在 ±8 格以内用 `move_entity_pos_rot`（1/4096 精度，包小），
+/// 否则退回 `teleport_entity`（i16 装不下）。
+fn sync_movement(registry: &Arc<PlayerRegistry>, me: &PeerInfo, mv: Movement) {
+    let Some(new_pos) = mv.pos else {
+        // 只转了头：身体朝向用 move_entity_rot，头部用 rotate_head
+        let yaw = mv.yaw.unwrap_or(me.yaw);
+        let pitch = mv.pitch.unwrap_or(me.pitch);
+        let mut w = Writer::new();
+        playpkt::write_move_entity_rot(&mut w, me.entity_id, yaw, pitch, mv.on_ground);
+        registry.broadcast_except(me.entity_id, w.into_vec());
+
+        let mut w = Writer::new();
+        playpkt::write_rotate_head(&mut w, me.entity_id, yaw);
+        registry.broadcast_except(me.entity_id, w.into_vec());
+        registry.update_movement(me.entity_id, me.pos, yaw, pitch, mv.on_ground);
+        return;
+    };
+
+    let yaw = mv.yaw.unwrap_or(me.yaw);
+    let pitch = mv.pitch.unwrap_or(me.pitch);
+    let delta = (
+        new_pos.0 - me.pos.0,
+        new_pos.1 - me.pos.1,
+        new_pos.2 - me.pos.2,
+    );
+
+    let packet = if delta.0.abs() < 8.0 && delta.1.abs() < 8.0 && delta.2.abs() < 8.0 {
+        let mut w = Writer::new();
+        if mv.yaw.is_some() || mv.pitch.is_some() {
+            playpkt::write_move_entity_pos_rot(&mut w, me.entity_id, delta, yaw, pitch, mv.on_ground);
+        } else {
+            playpkt::write_move_entity_pos(&mut w, me.entity_id, delta, mv.on_ground);
+        }
+        w.into_vec()
+    } else {
+        let mut w = Writer::new();
+        playpkt::write_teleport_entity(
+            &mut w,
+            me.entity_id,
+            new_pos,
+            (0.0, 0.0, 0.0),
+            yaw,
+            pitch,
+            mv.on_ground,
+        );
+        w.into_vec()
+    };
+
+    registry.broadcast_except(me.entity_id, packet);
+    registry.update_movement(me.entity_id, new_pos, yaw, pitch, mv.on_ground);
+}
+
+fn info_entry(p: &PeerInfo) -> playpkt::PlayerInfoEntry {
+    playpkt::PlayerInfoEntry {
+        uuid: p.uuid,
+        name: p.name.clone(),
+        game_mode: p.game_mode,
+        listed: true,
+        latency: 0,
+        list_order: 0,
+    }
+}
+
+fn write_add_player(w: &mut Writer, p: &PeerInfo) {
+    playpkt::write_add_entity(
+        w,
+        p.entity_id,
+        &p.uuid,
+        playpkt::entity_type::PLAYER,
+        p.pos,
+        p.yaw,
+        p.pitch,
+        p.yaw,
+    );
+}
+
+/// 两个坐标是否在 `radius` 之内（只用水平距离，竖直方向世界很薄）。
+fn within(a: (f64, f64, f64), b: (f64, f64, f64), radius: f64) -> bool {
+    let dx = a.0 - b.0;
+    let dz = a.2 - b.2;
+    (dx * dx + dz * dz).sqrt() <= radius
 }
 
 /// 解析握手包，返回 (protocol, next_state)。
@@ -376,5 +639,73 @@ mod tests {
     fn protocol_version_is_776() {
         assert_eq!(PROTOCOL_VERSION, 776);
         assert_eq!(VERSION_NAME, "26.2");
+    }
+
+    fn move_packet(id: i32, body: &[u8]) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.varint(id);
+        w.bytes(body);
+        w.into_vec()
+    }
+
+    #[test]
+    fn parse_move_pos_reads_coords_and_flags() {
+        let mut w = Writer::new();
+        w.f64(10.5);
+        w.f64(64.0);
+        w.f64(-3.25);
+        w.u8(0x01); // onGround
+        let pkt = move_packet(ids::ID_SB_PLAY_MOVE_PLAYER_POS, w.as_slice());
+
+        let mv = parse_move(ids::ID_SB_PLAY_MOVE_PLAYER_POS, &pkt).unwrap();
+        assert_eq!(mv.pos, Some((10.5, 64.0, -3.25)));
+        assert_eq!(mv.yaw, None, "Pos 变体不带朝向");
+        assert!(mv.on_ground);
+    }
+
+    #[test]
+    fn parse_move_pos_rot_reads_angles() {
+        let mut w = Writer::new();
+        w.f64(1.0);
+        w.f64(2.0);
+        w.f64(3.0);
+        w.f32(90.0);
+        w.f32(-30.0);
+        w.u8(0x00);
+        let pkt = move_packet(ids::ID_SB_PLAY_MOVE_PLAYER_POS_ROT, w.as_slice());
+
+        let mv = parse_move(ids::ID_SB_PLAY_MOVE_PLAYER_POS_ROT, &pkt).unwrap();
+        assert_eq!(mv.pos, Some((1.0, 2.0, 3.0)));
+        assert_eq!(mv.yaw, Some(90.0));
+        assert_eq!(mv.pitch, Some(-30.0));
+        assert!(!mv.on_ground);
+    }
+
+    #[test]
+    fn parse_move_rot_has_no_position() {
+        let mut w = Writer::new();
+        w.f32(45.0);
+        w.f32(10.0);
+        w.u8(0x03); // onGround + horizontalCollision
+        let pkt = move_packet(ids::ID_SB_PLAY_MOVE_PLAYER_ROT, w.as_slice());
+
+        let mv = parse_move(ids::ID_SB_PLAY_MOVE_PLAYER_ROT, &pkt).unwrap();
+        assert_eq!(mv.pos, None);
+        assert_eq!(mv.yaw, Some(45.0));
+        assert!(mv.on_ground, "只取 bit0，bit1 是 horizontalCollision");
+    }
+
+    #[test]
+    fn parse_move_status_only_reads_flag() {
+        let pkt = move_packet(ids::ID_SB_PLAY_MOVE_PLAYER_STATUS_ONLY, &[0x01]);
+        let mv = parse_move(ids::ID_SB_PLAY_MOVE_PLAYER_STATUS_ONLY, &pkt).unwrap();
+        assert_eq!(mv.pos, None);
+        assert_eq!(mv.yaw, None);
+        assert!(mv.on_ground);
+    }
+
+    #[test]
+    fn parse_move_rejects_unknown_id() {
+        assert!(parse_move(0x7FFF, &[0x00]).is_none());
     }
 }

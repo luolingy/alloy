@@ -40,6 +40,15 @@ pub const ID_SB_CFG_PONG: i32 = 0x05;
 pub const ID_SB_CFG_SELECT_KNOWN_PACKS: i32 = 0x07;
 
 // ---- play / clientbound ----
+pub const ID_PLAY_ADD_ENTITY: i32 = 0x00;
+pub const ID_PLAY_MOVE_ENTITY_POS: i32 = 0x34;
+pub const ID_PLAY_MOVE_ENTITY_POS_ROT: i32 = 0x35;
+pub const ID_PLAY_MOVE_ENTITY_ROT: i32 = 0x37;
+pub const ID_PLAY_PLAYER_INFO_REMOVE: i32 = 0x44;
+pub const ID_PLAY_PLAYER_INFO_UPDATE: i32 = 0x45;
+pub const ID_PLAY_REMOVE_ENTITIES: i32 = 0x4C;
+pub const ID_PLAY_ROTATE_HEAD: i32 = 0x52;
+pub const ID_PLAY_TELEPORT_ENTITY: i32 = 0x7C;
 pub const ID_PLAY_KEEP_ALIVE: i32 = 0x2B;
 pub const ID_PLAY_LEVEL_CHUNK_WITH_LIGHT: i32 = 0x2C;
 pub const ID_PLAY_LOGIN: i32 = 0x30;
@@ -60,9 +69,13 @@ pub const ID_SB_PLAY_ACCEPT_TELEPORTATION: i32 = 0x00;
 pub const ID_SB_PLAY_CHUNK_BATCH_RECEIVED: i32 = 0x0B;
 pub const ID_SB_PLAY_CLIENT_INFORMATION: i32 = 0x0E;
 pub const ID_SB_PLAY_KEEP_ALIVE: i32 = 0x1C;
+pub const ID_SB_PLAY_MOVE_PLAYER_POS: i32 = 0x1E;
 pub const ID_SB_PLAY_MOVE_PLAYER_POS_ROT: i32 = 0x1F;
+pub const ID_SB_PLAY_MOVE_PLAYER_ROT: i32 = 0x20;
+pub const ID_SB_PLAY_MOVE_PLAYER_STATUS_ONLY: i32 = 0x21;
 pub const ID_SB_PLAY_PLAYER_LOADED: i32 = 0x2C;
 pub const ID_SB_PLAY_PONG: i32 = 0x2D;
+pub const ID_SB_PLAY_SWING: i32 = 0x3F;
 
 /// 压缩阈值：与官方服务端一致（256）。
 pub const COMPRESSION_THRESHOLD: i32 = 256;

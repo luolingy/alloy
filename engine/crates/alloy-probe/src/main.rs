@@ -21,6 +21,7 @@ fn main() {
     let mut out: Option<String> = None;
     let mut idle_ms = 3000u64;
     let mut max_ms = 25000u64;
+    let mut walk_to: Option<(f64, f64, f64)> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -45,6 +46,13 @@ fn main() {
                 max_ms = v.parse().unwrap_or(25000);
                 i += 2;
             }
+            ("--walk-to", Some(v)) => {
+                let parts: Vec<f64> = v.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+                if parts.len() == 3 {
+                    walk_to = Some((parts[0], parts[1], parts[2]));
+                }
+                i += 2;
+            }
             ("--status", _) => {
                 status_only = true;
                 i += 1;
@@ -52,7 +60,7 @@ fn main() {
             ("--help" | "-h", _) => {
                 println!(
                     "用法: alloy-probe [--addr HOST:PORT] [--name NAME] [--status] [--out DIR] \
-                     [--idle-ms N] [--max-duration-ms N]"
+                     [--idle-ms N] [--max-duration-ms N] [--walk-to X,Y,Z]"
                 );
                 return;
             }
@@ -89,6 +97,9 @@ fn main() {
             std::process::exit(1);
         }
     };
+    if let Some(pos) = walk_to {
+        client.walk_to(pos);
+    }
 
     let report = match client.join(&name, Duration::from_millis(idle_ms), Duration::from_millis(max_ms)) {
         Ok(r) => r,
@@ -113,6 +124,17 @@ fn main() {
         println!("[probe] 出生位置: ({x:.2}, {y:.2}, {z:.2})");
     }
     println!("[probe] 收到区块: {} 个", report.chunks);
+    println!("[probe] tab 列表: {:?}", report.tab);
+    println!("[probe] 生成实体: {:?}", report.entities);
+    if !report.removed_entities.is_empty() {
+        println!("[probe] 移除实体: {:?}", report.removed_entities);
+    }
+    if !report.tab_removed.is_empty() {
+        println!("[probe] tab 移除: {} 条", report.tab_removed.len());
+    }
+    if report.entity_moves > 0 {
+        println!("[probe] 实体移动同步: {} 次", report.entity_moves);
+    }
     println!("[probe] 收到帧: {} 个", client.log().len());
     println!("[probe] 结束原因: {}", report.stop_reason);
 

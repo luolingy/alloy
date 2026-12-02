@@ -65,7 +65,9 @@ impl WorldProvider for AlloyServer {
             is_flat: true,
             has_last_death_location: false,
             portal_cooldown: 0,
-            sea_level: 63,
+            // 超平坦世界的「海平面」跟着地表走：官方默认超平坦把层铺在 y=-64..-61，
+            // 这里写 63 会让客户端雾效/天空色按海平面 63 算，和实际地形对不上。
+            sea_level: self.world.surface_y,
         }
     }
 

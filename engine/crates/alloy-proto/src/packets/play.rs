@@ -4,15 +4,41 @@
 //! `… commonPlayerSpawnInfo` → `onlineMode` → `enforcesSecureChat`。
 //! 之前写反了；两者都 false 时字节相同，所以这个错位一直没暴露。
 
-use alloy_core::{BlockPos, ChunkPos};
+use alloy_core::{BlockPos, ChunkPos, Uuid};
 
 use crate::ids::{
-    ID_PLAY_DISCONNECT, ID_PLAY_GAME_EVENT, ID_PLAY_KEEP_ALIVE, ID_PLAY_LEVEL_CHUNK_WITH_LIGHT,
-    ID_PLAY_LOGIN, ID_PLAY_PLAYER_ABILITIES, ID_PLAY_PLAYER_POSITION, ID_PLAY_SET_CHUNK_CACHE_CENTER,
+    ID_PLAY_ADD_ENTITY, ID_PLAY_DISCONNECT, ID_PLAY_GAME_EVENT, ID_PLAY_KEEP_ALIVE,
+    ID_PLAY_LEVEL_CHUNK_WITH_LIGHT, ID_PLAY_LOGIN, ID_PLAY_MOVE_ENTITY_POS,
+    ID_PLAY_MOVE_ENTITY_POS_ROT, ID_PLAY_MOVE_ENTITY_ROT, ID_PLAY_PLAYER_ABILITIES,
+    ID_PLAY_PLAYER_INFO_REMOVE, ID_PLAY_PLAYER_INFO_UPDATE, ID_PLAY_PLAYER_POSITION,
+    ID_PLAY_REMOVE_ENTITIES, ID_PLAY_ROTATE_HEAD, ID_PLAY_SET_CHUNK_CACHE_CENTER,
     ID_PLAY_SET_CHUNK_CACHE_RADIUS, ID_PLAY_SET_DEFAULT_SPAWN_POSITION, ID_PLAY_SET_HELD_SLOT,
-    ID_PLAY_SET_TIME, ID_PLAY_SYSTEM_CHAT,
+    ID_PLAY_SET_TIME, ID_PLAY_SYSTEM_CHAT, ID_PLAY_TELEPORT_ENTITY,
 };
 use crate::writer::Writer;
+
+/// 把角度（度）压成 1 字节，与 `Mth.packDegrees` 一致：`(byte)(deg * 256 / 360)`。
+///
+/// ★ 必须先在 `i32` 里截断再窄化成 `u8`（Java 是 `(byte)` 窄化 = 回绕）。
+/// 直接 `as i8` 是**饱和**转换：180° 会被压成 127 而不是 0x80。
+pub fn pack_degrees(deg: f32) -> u8 {
+    ((deg * 256.0 / 360.0) as i32) as u8
+}
+
+/// 位置增量压成 i16，与 `(short)(d * 4096.0)` 一致（同样是回绕不是饱和）。
+pub fn pack_relative(delta: f64) -> i16 {
+    ((delta * 4096.0) as i32) as i16
+}
+
+/// `EntityType` 在 `minecraft:entity_type` 注册表里的下标。
+///
+/// ★ 这个注册表**不在配置阶段下发**（官方只发 29 个，其中没有 entity_type），
+/// 客户端用的是内置表，所以下标必须与官方 `BuiltInRegistries.ENTITY_TYPE` 一致。
+/// 数值由 `tools/mcdata/DumpEntityTypes.java` 从官方 26.2 服务端导出。
+pub mod entity_type {
+    /// `minecraft:player`
+    pub const PLAYER: i32 = 156;
+}
 
 /// `CommonPlayerSpawnInfo`。
 #[derive(Debug, Clone)]
@@ -240,8 +266,200 @@ pub fn write_set_time(w: &mut Writer, game_time: i64) {
     w.varint(0); // clockUpdates 空表
 }
 
-/// 光照数据（`ClientboundLightUpdatePacketData`）。
-#[derive(Debug, Clone, Default)]
+// ==================== 多玩家同步 ====================
+
+/// `ClientboundPlayerInfoUpdatePacket.Action` 的位掩码（EnumSet 按 ordinal 排位）。
+///
+/// 线格式：`writeEnumSet` 写**定长**位域，8 个枚举值 → 1 字节。
+pub mod info_action {
+    pub const ADD_PLAYER: u8 = 1 << 0;
+    pub const INITIALIZE_CHAT: u8 = 1 << 1;
+    pub const UPDATE_GAME_MODE: u8 = 1 << 2;
+    pub const UPDATE_LISTED: u8 = 1 << 3;
+    pub const UPDATE_LATENCY: u8 = 1 << 4;
+    pub const UPDATE_DISPLAY_NAME: u8 = 1 << 5;
+    pub const UPDATE_LIST_ORDER: u8 = 1 << 6;
+    pub const UPDATE_HAT: u8 = 1 << 7;
+
+    /// 进服时最常用的一组：进 tab 列表所需的最小集合（不含聊天会话与显示名）。
+    pub const INITIAL: u8 = ADD_PLAYER | UPDATE_GAME_MODE | UPDATE_LISTED | UPDATE_LATENCY;
+}
+
+/// tab 列表里的一条玩家信息。
+#[derive(Debug, Clone)]
+pub struct PlayerInfoEntry {
+    pub uuid: Uuid,
+    pub name: String,
+    /// 0=生存 1=创造 2=冒险 3=旁观。
+    pub game_mode: u8,
+    pub listed: bool,
+    pub latency: i32,
+    /// 列表排序权重，0 表示默认。
+    pub list_order: i32,
+}
+
+/// `clientbound/player_info_update`（0x45）。
+///
+/// 每个条目 = UUID + 按 [`info_action`] 位从低到高依次写各字段。
+pub fn write_player_info_update(w: &mut Writer, actions: u8, entries: &[PlayerInfoEntry]) {
+    w.varint(ID_PLAY_PLAYER_INFO_UPDATE);
+    w.u8(actions); // EnumSet 定长位域：8 个值 → 1 字节
+    w.varint(entries.len() as i32);
+    for e in entries {
+        w.uuid(&e.uuid);
+        if actions & info_action::ADD_PLAYER != 0 {
+            w.string(&e.name); // PLAYER_NAME（上限 16 字符）
+            w.varint(0); // GAME_PROFILE_PROPERTIES 空表
+        }
+        if actions & info_action::INITIALIZE_CHAT != 0 {
+            w.bool(false); // 无聊天会话（离线模式没有签名密钥）
+        }
+        if actions & info_action::UPDATE_GAME_MODE != 0 {
+            w.varint(e.game_mode as i32);
+        }
+        if actions & info_action::UPDATE_LISTED != 0 {
+            w.bool(e.listed);
+        }
+        if actions & info_action::UPDATE_LATENCY != 0 {
+            w.varint(e.latency);
+        }
+        if actions & info_action::UPDATE_DISPLAY_NAME != 0 {
+            w.bool(false); // Optional<Component> 为空 → 客户端用 profile 名字
+        }
+        if actions & info_action::UPDATE_LIST_ORDER != 0 {
+            w.varint(e.list_order);
+        }
+        if actions & info_action::UPDATE_HAT != 0 {
+            w.bool(true);
+        }
+    }
+}
+
+/// `clientbound/player_info_remove`（0x44）：把玩家从 tab 列表移除。
+pub fn write_player_info_remove(w: &mut Writer, uuids: &[Uuid]) {
+    w.varint(ID_PLAY_PLAYER_INFO_REMOVE);
+    w.varint(uuids.len() as i32);
+    for u in uuids {
+        w.uuid(u);
+    }
+}
+
+/// `clientbound/add_entity`（0x00）：在客户端世界里生成一个实体。
+///
+/// 速度用 `LpVec3` 编码；全 0 时它只写 1 个字节 `0x00`（见官方 `LpVec3.write`：
+/// `absMax < 3.05e-5` 直接写 0 返回），所以这里固定写 0 即可。
+#[allow(clippy::too_many_arguments)]
+pub fn write_add_entity(
+    w: &mut Writer,
+    entity_id: i32,
+    uuid: &Uuid,
+    entity_type: i32,
+    pos: (f64, f64, f64),
+    yaw: f32,
+    pitch: f32,
+    head_yaw: f32,
+) {
+    w.varint(ID_PLAY_ADD_ENTITY);
+    w.varint(entity_id);
+    w.uuid(uuid);
+    w.varint(entity_type);
+    w.f64(pos.0);
+    w.f64(pos.1);
+    w.f64(pos.2);
+    w.u8(0); // LpVec3 零速度
+    w.u8(pack_degrees(pitch));
+    w.u8(pack_degrees(yaw));
+    w.u8(pack_degrees(head_yaw));
+    w.varint(0); // data（玩家用不到，0 = 无额外数据）
+}
+
+/// `clientbound/remove_entities`（0x4C）：移除实体。
+pub fn write_remove_entities(w: &mut Writer, ids: &[i32]) {
+    w.varint(ID_PLAY_REMOVE_ENTITIES);
+    w.varint(ids.len() as i32);
+    for id in ids {
+        w.varint(*id);
+    }
+}
+
+/// `clientbound/teleport_entity`（0x7C）：实体绝对传送。
+pub fn write_teleport_entity(
+    w: &mut Writer,
+    entity_id: i32,
+    pos: (f64, f64, f64),
+    delta: (f64, f64, f64),
+    yaw: f32,
+    pitch: f32,
+    on_ground: bool,
+) {
+    w.varint(ID_PLAY_TELEPORT_ENTITY);
+    w.varint(entity_id);
+    w.f64(pos.0);
+    w.f64(pos.1);
+    w.f64(pos.2);
+    w.f64(delta.0);
+    w.f64(delta.1);
+    w.f64(delta.2);
+    w.f32(yaw);
+    w.f32(pitch);
+    w.i32(0); // relatives 空集
+    w.bool(on_ground);
+}
+
+/// `clientbound/move_entity_packet$pos_rot`（0x35）：小位移 + 转向。
+///
+/// 位移是 1/4096 方块为单位的 i16，所以只能表达 ±8 格以内的变化；
+/// 超出就必须退回 [`write_teleport_entity`]。
+pub fn write_move_entity_pos_rot(
+    w: &mut Writer,
+    entity_id: i32,
+    delta: (f64, f64, f64),
+    yaw: f32,
+    pitch: f32,
+    on_ground: bool,
+) {
+    w.varint(ID_PLAY_MOVE_ENTITY_POS_ROT);
+    w.varint(entity_id);
+    w.i16(pack_relative(delta.0));
+    w.i16(pack_relative(delta.1));
+    w.i16(pack_relative(delta.2));
+    w.u8(pack_degrees(yaw));
+    w.u8(pack_degrees(pitch));
+    w.bool(on_ground);
+}
+
+/// `clientbound/move_entity_packet$pos`（0x34）：只动位置不转向。
+pub fn write_move_entity_pos(
+    w: &mut Writer,
+    entity_id: i32,
+    delta: (f64, f64, f64),
+    on_ground: bool,
+) {
+    w.varint(ID_PLAY_MOVE_ENTITY_POS);
+    w.varint(entity_id);
+    w.i16(pack_relative(delta.0));
+    w.i16(pack_relative(delta.1));
+    w.i16(pack_relative(delta.2));
+    w.bool(on_ground);
+}
+
+/// `clientbound/move_entity_packet$rot`（0x37）：原地转头。
+pub fn write_move_entity_rot(w: &mut Writer, entity_id: i32, yaw: f32, pitch: f32, on_ground: bool) {
+    w.varint(ID_PLAY_MOVE_ENTITY_ROT);
+    w.varint(entity_id);
+    w.u8(pack_degrees(yaw));
+    w.u8(pack_degrees(pitch));
+    w.bool(on_ground);
+}
+
+/// `clientbound/rotate_head`（0x52）：头部独立转动（身体不动时用）。
+pub fn write_rotate_head(w: &mut Writer, entity_id: i32, head_yaw: f32) {
+    w.varint(ID_PLAY_ROTATE_HEAD);
+    w.varint(entity_id);
+    w.u8(pack_degrees(head_yaw));
+}
+
+/// 光照数据（`ClientboundLightUpdatePacketData`）。#[derive(Debug, Clone, Default)]
 pub struct LightData {
     pub sky_mask: Vec<i64>,
     pub block_mask: Vec<i64>,
@@ -413,5 +631,183 @@ mod tests {
         write_system_chat(&mut w, r#"{"text":"hi"}"#, true);
         let bytes = w.into_vec();
         assert_eq!(*bytes.last().unwrap(), 1);
+    }
+
+    // ---------- 多玩家同步 ----------
+
+    #[test]
+    fn player_info_update_layout() {
+        let entry = PlayerInfoEntry {
+            uuid: Uuid::offline_player("tester"),
+            name: "tester".into(),
+            game_mode: 1,
+            listed: true,
+            latency: 0,
+            list_order: 0,
+        };
+        let mut w = Writer::new();
+        write_player_info_update(&mut w, info_action::INITIAL, &[entry]);
+        let bytes = w.into_vec();
+
+        assert_eq!(bytes[0] as i32, ID_PLAY_PLAYER_INFO_UPDATE);
+        // EnumSet 定长位域：ADD_PLAYER(1) | GAME_MODE(4) | LISTED(8) | LATENCY(16) = 0x1D
+        assert_eq!(bytes[1], 0x1D);
+        let mut r = Reader::new(&bytes[2..]);
+        assert_eq!(r.varint().unwrap(), 1, "条目数");
+        r.skip(16).unwrap(); // uuid
+        assert_eq!(r.string(16).unwrap(), "tester");
+        assert_eq!(r.varint().unwrap(), 0, "properties 空表");
+        assert_eq!(r.varint().unwrap(), 1, "game mode");
+        assert_eq!(r.u8().unwrap(), 1, "listed");
+        assert_eq!(r.varint().unwrap(), 0, "latency");
+        assert_eq!(r.remaining(), 0, "INITIAL 不该写 displayName / listOrder / hat");
+    }
+
+    #[test]
+    fn player_info_update_all_actions_roundtrip() {
+        let entry = PlayerInfoEntry {
+            uuid: Uuid::offline_player("x"),
+            name: "x".into(),
+            game_mode: 3,
+            listed: false,
+            latency: 42,
+            list_order: 7,
+        };
+        let mut w = Writer::new();
+        write_player_info_update(&mut w, 0xFF, &[entry]);
+        let bytes = w.into_vec();
+        assert_eq!(bytes[1], 0xFF, "全 8 个 action 都要置位");
+        let mut r = Reader::new(&bytes[2..]);
+        assert_eq!(r.varint().unwrap(), 1);
+        r.skip(16).unwrap();
+        assert_eq!(r.string(16).unwrap(), "x");
+        assert_eq!(r.varint().unwrap(), 0); // properties
+        assert_eq!(r.u8().unwrap(), 0); // 无 chat session
+        assert_eq!(r.varint().unwrap(), 3); // game mode
+        assert_eq!(r.u8().unwrap(), 0); // listed=false
+        assert_eq!(r.varint().unwrap(), 42); // latency
+        assert_eq!(r.u8().unwrap(), 0); // displayName 为空
+        assert_eq!(r.varint().unwrap(), 7); // listOrder
+        assert_eq!(r.u8().unwrap(), 1); // hat
+        assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn add_entity_matches_vanilla_layout() {
+        let uuid = Uuid::offline_player("tester");
+        let mut w = Writer::new();
+        write_add_entity(
+            &mut w,
+            7,
+            &uuid,
+            entity_type::PLAYER,
+            (0.5, 65.0, -1.5),
+            90.0,
+            0.0,
+            90.0,
+        );
+        let bytes = w.into_vec();
+        assert_eq!(bytes[0] as i32, ID_PLAY_ADD_ENTITY);
+        let mut r = Reader::new(&bytes[1..]);
+        assert_eq!(r.varint().unwrap(), 7);
+        assert_eq!(r.bytes(16).unwrap(), &uuid.as_bytes()[..]);
+        assert_eq!(r.varint().unwrap(), 156, "minecraft:player = 156");
+        assert_eq!(r.f64().unwrap(), 0.5);
+        assert_eq!(r.f64().unwrap(), 65.0);
+        assert_eq!(r.f64().unwrap(), -1.5);
+        assert_eq!(r.u8().unwrap(), 0, "LpVec3 零速度只有 1 字节");
+        assert_eq!(r.u8().unwrap(), pack_degrees(0.0), "xRot");
+        assert_eq!(r.u8().unwrap(), pack_degrees(90.0), "yRot");
+        assert_eq!(r.u8().unwrap(), pack_degrees(90.0), "yHeadRot");
+        assert_eq!(r.varint().unwrap(), 0, "data");
+        assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn remove_entities_lists_ids() {
+        let mut w = Writer::new();
+        write_remove_entities(&mut w, &[3, 200]);
+        let bytes = w.into_vec();
+        assert_eq!(bytes[0] as i32, ID_PLAY_REMOVE_ENTITIES);
+        let mut r = Reader::new(&bytes[1..]);
+        assert_eq!(r.varint().unwrap(), 2);
+        assert_eq!(r.varint().unwrap(), 3);
+        assert_eq!(r.varint().unwrap(), 200);
+    }
+
+    #[test]
+    fn player_info_remove_lists_uuids() {
+        let a = Uuid::offline_player("a");
+        let b = Uuid::offline_player("b");
+        let mut w = Writer::new();
+        write_player_info_remove(&mut w, &[a, b]);
+        let bytes = w.into_vec();
+        assert_eq!(bytes[0] as i32, ID_PLAY_PLAYER_INFO_REMOVE);
+        assert_eq!(bytes[1], 2);
+        assert_eq!(bytes.len(), 2 + 32);
+    }
+
+    #[test]
+    fn teleport_entity_layout() {
+        let mut w = Writer::new();
+        write_teleport_entity(
+            &mut w,
+            9,
+            (100.0, 70.0, -100.0),
+            (0.0, 0.0, 0.0),
+            180.0,
+            -45.0,
+            true,
+        );
+        let bytes = w.into_vec();
+        assert_eq!(bytes[0] as i32, ID_PLAY_TELEPORT_ENTITY);
+        let mut r = Reader::new(&bytes[1..]);
+        assert_eq!(r.varint().unwrap(), 9);
+        assert_eq!(r.f64().unwrap(), 100.0);
+        assert_eq!(r.f64().unwrap(), 70.0);
+        assert_eq!(r.f64().unwrap(), -100.0);
+        r.skip(24).unwrap(); // delta
+        assert_eq!(r.f32().unwrap(), 180.0);
+        assert_eq!(r.f32().unwrap(), -45.0);
+        assert_eq!(r.i32().unwrap(), 0, "relatives 空集");
+        assert_eq!(r.u8().unwrap(), 1, "onGround");
+        assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn move_entity_pos_rot_packs_relative_units() {
+        let mut w = Writer::new();
+        write_move_entity_pos_rot(&mut w, 5, (1.0, -0.5, 0.25), 90.0, 0.0, true);
+        let bytes = w.into_vec();
+        assert_eq!(bytes[0] as i32, ID_PLAY_MOVE_ENTITY_POS_ROT);
+        let mut r = Reader::new(&bytes[1..]);
+        assert_eq!(r.varint().unwrap(), 5);
+        assert_eq!(r.i16().unwrap(), 4096, "1 格 = 4096 单位");
+        assert_eq!(r.i16().unwrap(), -2048);
+        assert_eq!(r.i16().unwrap(), 1024);
+        assert_eq!(r.u8().unwrap(), pack_degrees(90.0));
+        assert_eq!(r.u8().unwrap(), 0);
+        assert_eq!(r.u8().unwrap(), 1);
+    }
+
+    #[test]
+    fn pack_degrees_matches_vanilla_formula() {
+        assert_eq!(pack_degrees(0.0), 0);
+        assert_eq!(pack_degrees(90.0), 64);
+        assert_eq!(pack_degrees(180.0), 0x80);
+        assert_eq!(pack_degrees(-90.0), 0xC0);
+        assert_eq!(pack_degrees(359.0), 0xFF);
+    }
+
+    #[test]
+    fn rotate_head_is_varint_plus_byte() {
+        let mut w = Writer::new();
+        write_rotate_head(&mut w, 300, 45.0);
+        let bytes = w.into_vec();
+        assert_eq!(bytes[0] as i32, ID_PLAY_ROTATE_HEAD);
+        let mut r = Reader::new(&bytes[1..]);
+        assert_eq!(r.varint().unwrap(), 300);
+        assert_eq!(r.u8().unwrap(), pack_degrees(45.0));
+        assert_eq!(r.remaining(), 0);
     }
 }

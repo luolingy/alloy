@@ -125,6 +125,16 @@ pub struct JoinReport {
     pub player_id: Option<i32>,
     /// 出生位置。
     pub position: Option<(f64, f64, f64)>,
+    /// tab 列表里出现过的玩家名（`player_info_update` 的 ADD_PLAYER 部分）。
+    pub tab: Vec<String>,
+    /// 收到 `add_entity` 的实体 id（多玩家同步是否生效）。
+    pub entities: Vec<i32>,
+    /// 收到 `remove_entities` 的实体 id。
+    pub removed_entities: Vec<i32>,
+    /// 收到 `player_info_remove` 的 UUID。
+    pub tab_removed: Vec<Uuid>,
+    /// 收到 `move_entity*` / `teleport_entity` 的次数。
+    pub entity_moves: usize,
     /// 停止原因。
     pub stop_reason: String,
 }
@@ -133,6 +143,8 @@ pub struct JoinReport {
 pub struct ProbeClient {
     conn: Connection<TcpStream>,
     log: FrameLog,
+    /// 进服后要走到这个位置（用于验证「移动能广播给其他玩家」）。
+    walk_to: Option<(f64, f64, f64)>,
 }
 
 impl ProbeClient {
@@ -143,7 +155,13 @@ impl ProbeClient {
         Ok(ProbeClient {
             conn: Connection::new(stream, addr.to_string()),
             log: FrameLog::new(),
+            walk_to: None,
         })
+    }
+
+    /// 进服并收到出生位置后，往这个坐标走一步（发 `move_player_pos_rot`）。
+    pub fn walk_to(&mut self, pos: (f64, f64, f64)) {
+        self.walk_to = Some(pos);
     }
 
     pub fn frames(&self) -> &[CapturedFrame] {
@@ -351,6 +369,19 @@ impl ProbeClient {
                             w.varint(ids::ID_SB_PLAY_ACCEPT_TELEPORTATION);
                             w.varint(tid);
                             self.send(w.as_slice())?;
+
+                            // 出生点确认后走一步，让别的玩家收到移动同步
+                            if let Some(target) = self.walk_to.take() {
+                                let mut w = Writer::new();
+                                w.varint(ids::ID_SB_PLAY_MOVE_PLAYER_POS_ROT);
+                                w.f64(target.0);
+                                w.f64(target.1);
+                                w.f64(target.2);
+                                w.f32(90.0); // yRot
+                                w.f32(0.0); // xRot
+                                w.u8(0x01); // onGround
+                                self.send(w.as_slice())?;
+                            }
                         }
                         ids::ID_PLAY_KEEP_ALIVE => {
                             let mut r = Reader::new(&payload[1..]);
@@ -375,6 +406,48 @@ impl ProbeClient {
                             let reason = r.string(32767).unwrap_or_default();
                             report.stop_reason = format!("服务端踢出：{reason}");
                             break;
+                        }
+                        ids::ID_PLAY_PLAYER_INFO_UPDATE => {
+                            if let Ok(entries) = parse_info_entries(&payload[1..]) {
+                                for e in entries {
+                                    if !report.tab.contains(&e.0) {
+                                        report.tab.push(e.0);
+                                    }
+                                }
+                            }
+                        }
+                        ids::ID_PLAY_PLAYER_INFO_REMOVE => {
+                            let mut r = Reader::new(&payload[1..]);
+                            if let Ok(n) = r.varint() {
+                                for _ in 0..n {
+                                    if let Ok(u) = r.uuid() {
+                                        report.tab_removed.push(u);
+                                    }
+                                }
+                            }
+                        }
+                        ids::ID_PLAY_ADD_ENTITY => {
+                            let mut r = Reader::new(&payload[1..]);
+                            if let Ok(id) = r.varint() {
+                                report.entities.push(id);
+                            }
+                        }
+                        ids::ID_PLAY_REMOVE_ENTITIES => {
+                            let mut r = Reader::new(&payload[1..]);
+                            if let Ok(n) = r.varint() {
+                                for _ in 0..n {
+                                    if let Ok(id) = r.varint() {
+                                        report.removed_entities.push(id);
+                                    }
+                                }
+                            }
+                        }
+                        ids::ID_PLAY_MOVE_ENTITY_POS
+                        | ids::ID_PLAY_MOVE_ENTITY_POS_ROT
+                        | ids::ID_PLAY_MOVE_ENTITY_ROT
+                        | ids::ID_PLAY_TELEPORT_ENTITY
+                        | ids::ID_PLAY_ROTATE_HEAD => {
+                            report.entity_moves += 1;
                         }
                         _ => {}
                     }
@@ -401,10 +474,62 @@ impl ProbeClient {
     }
 }
 
+/// 解析 `player_info_update` 的条目，返回 `(玩家名, UUID)`。
+///
+/// 只关心 `ADD_PLAYER`（0x01）这一位；其余位按已知长度跳过。
+/// 解析失败就返回 Err —— 探针只做统计，不该因为一个字段错位就 panic。
+fn parse_info_entries(body: &[u8]) -> Result<Vec<(String, Uuid)>, String> {
+    let mut r = Reader::new(body);
+    let actions = r.u8().map_err(|e| e.to_string())?;
+    let count = r.varint().map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for _ in 0..count {
+        let uuid = r.uuid().map_err(|e| e.to_string())?;
+        let mut name = String::new();
+        if actions & 0x01 != 0 {
+            name = r.string(16).map_err(|e| e.to_string())?;
+            let props = r.varint().map_err(|e| e.to_string())?;
+            for _ in 0..props {
+                let _ = r.string(32767).map_err(|e| e.to_string())?;
+                let _ = r.string(32767).map_err(|e| e.to_string())?;
+                let _ = r.bool().map_err(|e| e.to_string())?;
+            }
+        }
+        if actions & 0x02 != 0 {
+            // INITIALIZE_CHAT：Optional<RemoteChatSession.Data>
+            if r.bool().map_err(|e| e.to_string())? {
+                return Err("探针不支持解析带聊天会话的 player_info".into());
+            }
+        }
+        if actions & 0x04 != 0 {
+            let _ = r.varint().map_err(|e| e.to_string())?;
+        }
+        if actions & 0x08 != 0 {
+            let _ = r.bool().map_err(|e| e.to_string())?;
+        }
+        if actions & 0x10 != 0 {
+            let _ = r.varint().map_err(|e| e.to_string())?;
+        }
+        if actions & 0x20 != 0 {
+            // Optional<Component>：探针不解析 NBT，只要求它是空
+            if r.bool().map_err(|e| e.to_string())? {
+                return Err("探针不支持解析带 displayName 的 player_info".into());
+            }
+        }
+        if actions & 0x40 != 0 {
+            let _ = r.varint().map_err(|e| e.to_string())?;
+        }
+        if actions & 0x80 != 0 {
+            let _ = r.bool().map_err(|e| e.to_string())?;
+        }
+        out.push((name, uuid));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn captured_frame_name_lookup() {
         let f = CapturedFrame {
