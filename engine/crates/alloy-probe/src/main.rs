@@ -24,6 +24,8 @@ fn main() {
     let mut walk_to: Option<(f64, f64, f64)> = None;
     let mut say: Option<String> = None;
     let mut break_at: Option<(i32, i32, i32)> = None;
+    let mut place_at: Option<(i32, i32, i32)> = None;
+    let mut place_face = "up".to_string();
 
     let mut i = 0;
     while i < args.len() {
@@ -66,6 +68,17 @@ fn main() {
                 }
                 i += 2;
             }
+            ("--place", Some(v)) => {
+                let parts: Vec<i32> = v.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+                if parts.len() == 3 {
+                    place_at = Some((parts[0], parts[1], parts[2]));
+                }
+                i += 2;
+            }
+            ("--face", Some(v)) => {
+                place_face = v.to_ascii_lowercase();
+                i += 2;
+            }
             ("--status", _) => {
                 status_only = true;
                 i += 1;
@@ -74,7 +87,7 @@ fn main() {
                 println!(
                     "用法: alloy-probe [--addr HOST:PORT] [--name NAME] [--status] [--out DIR] \
                      [--idle-ms N] [--max-duration-ms N] [--walk-to X,Y,Z] [--say TEXT] \
-                     [--break X,Y,Z]"
+                     [--break X,Y,Z] [--place X,Y,Z] [--face up|down|north|south|west|east]"
                 );
                 return;
             }
@@ -119,6 +132,9 @@ fn main() {
     }
     if let Some((x, y, z)) = break_at {
         client.break_block(alloy_core::BlockPos::new(x, y, z));
+    }
+    if let Some((x, y, z)) = place_at {
+        client.place_block(alloy_core::BlockPos::new(x, y, z), parse_face(&place_face));
     }
 
     let report = match client.join(&name, Duration::from_millis(idle_ms), Duration::from_millis(max_ms)) {
@@ -170,6 +186,18 @@ fn main() {
             println!("          ({x}, {y}, {z}) → 状态 {state}");
         }
     }
+    if !report.hotbar.is_empty() {
+        println!("[probe] 快捷栏 {} 格:", report.hotbar.len());
+        for (slot, (item, count)) in &report.hotbar {
+            let name = alloy_world::item(*item)
+                .map(|i| i.name)
+                .unwrap_or("<未知物品>");
+            println!("          槽 {slot}: {name} ×{count}");
+        }
+    }
+    if let Some(slot) = report.held_slot {
+        println!("[probe] 选中槽位: {slot}");
+    }
     println!("[probe] 收到帧: {} 个", client.log().len());
     println!("[probe] 结束原因: {}", report.stop_reason);
 
@@ -203,4 +231,17 @@ fn dump(dir: &str, client: &ProbeClient) -> std::io::Result<()> {
     std::fs::write(format!("{dir}/frames.bin"), client.log().dump_frames())?;
     std::fs::write(format!("{dir}/index.tsv"), client.log().dump_index())?;
     Ok(())
+}
+
+/// `--face` 参数解析；认不出来的按 `up` 处理。
+fn parse_face(s: &str) -> alloy_core::Direction {
+    use alloy_core::Direction;
+    match s {
+        "down" => Direction::Down,
+        "north" => Direction::North,
+        "south" => Direction::South,
+        "west" => Direction::West,
+        "east" => Direction::East,
+        _ => Direction::Up,
+    }
 }

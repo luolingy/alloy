@@ -142,6 +142,10 @@ pub struct JoinReport {
     pub chats: Vec<String>,
     /// 收到 `block_update` 的 `(坐标, 状态 id)`。
     pub block_updates: Vec<((i32, i32, i32), i32)>,
+    /// 服务端下发的快捷栏内容：`(槽位, (物品 id, 数量))`。
+    pub hotbar: Vec<(i32, (i32, i32))>,
+    /// 服务端下发的选中槽位（`set_held_slot`）。
+    pub held_slot: Option<i32>,
     /// 停止原因。
     pub stop_reason: String,
 }
@@ -156,6 +160,8 @@ pub struct ProbeClient {
     say: Option<String>,
     /// 进服后要挖掉的方块（用于验证方块更新广播）。
     break_at: Option<alloy_core::BlockPos>,
+    /// 进服后要放置的方块：`(点哪个方块, 点哪个面)`。
+    place_at: Option<(alloy_core::BlockPos, alloy_core::Direction)>,
 }
 
 impl ProbeClient {
@@ -169,6 +175,7 @@ impl ProbeClient {
             walk_to: None,
             say: None,
             break_at: None,
+            place_at: None,
         })
     }
 
@@ -185,6 +192,11 @@ impl ProbeClient {
     /// 进服后挖掉一个方块。
     pub fn break_block(&mut self, pos: alloy_core::BlockPos) {
         self.break_at = Some(pos);
+    }
+
+    /// 进服后右击某个方块的某个面（放方块）。
+    pub fn place_block(&mut self, pos: alloy_core::BlockPos, face: alloy_core::Direction) {
+        self.place_at = Some((pos, face));
     }
 
     pub fn frames(&self) -> &[CapturedFrame] {
@@ -396,6 +408,18 @@ impl ProbeClient {
                                 report.block_updates.push(((p.x, p.y, p.z), state));
                             }
                         }
+                        ids::ID_PLAY_SET_PLAYER_INVENTORY => {
+                            let mut r = Reader::new(&payload[1..]);
+                            if let Ok(slot) = r.varint() {
+                                if let Some(stack) = playpkt::read_item_stack(&mut r) {
+                                    report.hotbar.push((slot, (stack.item, stack.count)));
+                                }
+                            }
+                        }
+                        ids::ID_PLAY_SET_HELD_SLOT => {
+                            let mut r = Reader::new(&payload[1..]);
+                            report.held_slot = r.varint().ok();
+                        }
                         ids::ID_PLAY_PLAYER_POSITION => {
                             let mut r = Reader::new(&payload[1..]);
                             let tid = r.varint().map_err(|e| e.to_string())?;
@@ -438,6 +462,12 @@ impl ProbeClient {
                                     playpkt::ACTION_START_DESTROY_BLOCK,
                                     pos,
                                 );
+                                self.send(w.as_slice())?;
+                            }
+
+                            if let Some((pos, face)) = self.place_at.take() {
+                                let mut w = Writer::new();
+                                playpkt::write_sb_use_item_on(&mut w, pos, face, 1);
                                 self.send(w.as_slice())?;
                             }
                         }

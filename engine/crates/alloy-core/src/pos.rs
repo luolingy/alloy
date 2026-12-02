@@ -54,6 +54,17 @@ impl BlockPos {
     pub const fn section_index(self) -> usize {
         ((self.local_y() as usize) * 256) + ((self.local_z() as usize) * 16) + self.local_x() as usize
     }
+
+    /// 按分量偏移。
+    pub const fn offset(self, dx: i32, dy: i32, dz: i32) -> BlockPos {
+        BlockPos::new(self.x + dx, self.y + dy, self.z + dz)
+    }
+
+    /// 沿某个方向走一格。
+    pub const fn relative(self, dir: Direction) -> BlockPos {
+        let (dx, dy, dz) = dir.offset();
+        self.offset(dx, dy, dz)
+    }
 }
 
 /// 区块坐标（区块 = 16×16 的水平柱）。

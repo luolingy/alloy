@@ -176,13 +176,39 @@ pub struct WorldStore {
 - **光照只重算所在区块**。跨区块传播（比如在区块边界挖洞，邻居的天光要跟着变）没做，
   客户端在边界会看到一条硬边。这是已知限制，写在 `store.rs` 的文档注释里。
 
-## 8. 数据来源
+## 8. 放置方块
+
+`use_item_on` 里**没有物品信息** —— 只有「点了哪个方块、哪个面、哪只手」。
+所以服务端必须自己维护一份快捷栏镜像（`alloy-net::Hotbar`，9 格 + 选中槽位）：
+
+| 客户端包 | 作用 |
+|---|---|
+| `set_carried_item` (0x35) | 切快捷栏槽位，只有一个 `short` |
+| `set_creative_mode_slot` (0x38) | 创造模式改物品，`short` 槽位 + `ItemStack` |
+| `use_item_on` (0x42) | 右击方块 |
+
+创造模式的槽位号用的是 `InventoryMenu` 下标：`36..=44` 才是快捷栏 `0..=8`。
+直接把 36 当 0 用会写错格子。
+
+物品 → 方块状态的映射来自 `generated_items.rs`（1054 个 `BlockItem`），
+新方块落在「被点击方块 + 被点击面」上，且只有目标格是空气时才放得下。
+
+发物品用的是 `set_player_inventory`（0x6B，单槽）而不是 `container_set_content`
+（0x11，整份）—— 后者要按 `InventoryMenu` 的 46 格布局整份重发，布局记错客户端背包就全乱。
+
+`ItemStack` 的线上格式（`ItemStack.createOptionalStreamCodec` 反汇编）：
+`count(VarInt) | item(VarInt) | added(VarInt) | removed(VarInt)`，`count == 0` 即空。
+后两个是 `DataComponentPatch` 的条目数；我们只发裸物品，所以是两个 0。
+**带组件的物品（附魔书等）一律当空** —— 不猜组件内容。
+
+## 9. 数据来源
 
 | 数据 | 来源 | 工具 |
 |---|---|---|
 | 包 id 表 | 官方 server jar | `tools/protocol-probe/extract-packets.mjs` |
 | 包字段序 | `javap -c` 看 `StreamCodec.composite` 参数序 | `tools/protocol-probe/inspect-packet.mjs` |
 | 方块状态 | 跑 `Bootstrap.bootStrap()` 后遍历 `BuiltInRegistries.BLOCK` | `tools/mcdata/DumpBlocks.java` |
+| 物品 + 物品→方块 | 同上，遍历 `ITEM`，`BlockItem.getBlock().defaultBlockState()` | `tools/mcdata/DumpItems.java` |
 | 实体类型 | 同上，遍历 `ENTITY_TYPE` | `tools/mcdata/DumpEntityTypes.java` |
 | 注册表内容 | 抓官方服务端的配置阶段帧 | `tools/protocol-probe/dump-registries.mjs` |
 

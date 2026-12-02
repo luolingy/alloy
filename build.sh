@@ -25,7 +25,18 @@ if ! command -v cargo >/dev/null 2>&1 && [ -x /f/cache/cargo/bin/cargo ]; then
   export PATH="/f/cache/cargo/bin:$PATH"
 fi
 
-echo "==== 1/3 Rust 引擎 ===="
+echo "==== 1/4 生成表一致性 ===="
+# 方块表 / 物品表都是从官方 jar 导出的数据派生的，手工改过就会漂移。
+# 这里只校验不重写：真漂移了要重跑 tools/mcdata 下的导出 + 生成脚本。
+if command -v node >/dev/null 2>&1; then
+  node "$ROOT/tools/mcdata/gen-blocks.mjs" --check
+  node "$ROOT/tools/mcdata/gen-items.mjs" --check
+else
+  echo "跳过（没找到 node）"
+fi
+
+echo
+echo "==== 2/4 Rust 引擎 ===="
 cd "$ROOT/engine"
 if [ ${#CARGO_ARGS[@]} -gt 0 ]; then
   cargo build "${CARGO_ARGS[@]}"
@@ -37,12 +48,12 @@ if [ "$TEST" = 1 ]; then
 fi
 
 echo
-echo "==== 2/3 JNI 动态库 ===="
+echo "==== 3/4 JNI 动态库 ===="
 # Java 侧通过 -Djava.library.path 找这个库；必须和 compat-core 一起构建才有意义
 cargo build --release -p alloy-jni
 
 echo
-echo "==== 3/3 Java 兼容层 ===="
+echo "==== 4/4 Java 兼容层 ===="
 bash "$ROOT/java/build.sh"
 
 echo

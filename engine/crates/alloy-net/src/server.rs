@@ -8,9 +8,9 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use alloy_core::{ChunkPos, Uuid};
+use alloy_core::{ChunkPos, Direction, Uuid};
 use alloy_proto::packets::config as cfg;
-use alloy_proto::packets::play::{self as playpkt, SpawnInfo};
+use alloy_proto::packets::play::{self as playpkt, ItemStack, SpawnInfo};
 use alloy_proto::packets::{login as loginpkt, status};
 use alloy_proto::{ids, Flow, Stage, Writer};
 
@@ -50,17 +50,85 @@ pub trait WorldProvider: Send + Sync + 'static {
     fn break_block(&self, _pos: alloy_core::BlockPos) -> Option<Vec<u8>> {
         None
     }
+    /// 玩家进服时塞进快捷栏的物品（最多 9 个，索引即槽位）。默认不给东西。
+    ///
+    /// 之所以要发物品：客户端只有在手上有方块物品时才会发 `use_item_on`，
+    /// 空手右击不会产生任何放置包 —— 服务端就没机会响应。
+    fn hotbar(&self) -> Vec<ItemStack> {
+        Vec::new()
+    }
+    /// 玩家右击方块（放置 / 交互），返回要广播的 `block_update` 包。
+    ///
+    /// `held` 是那一刻服务端认为玩家手上的物品。返回 `None` 表示忽略。
+    fn use_item_on(&self, _pos: alloy_core::BlockPos, _face: Direction, _held: ItemStack) -> Option<Vec<u8>> {
+        None
+    }
     /// 玩家进服事件（模组监听用），返回要额外发送的包。
     fn on_player_join(&self, _name: &str, _uuid: Uuid) -> Vec<Vec<u8>> {
         Vec::new()
     }
 }
 
+/// 服务端侧的快捷栏镜像。
+///
+/// 只镜像 9 格快捷栏 —— 我们不给玩家主背包/盔甲/副手内容，也不需要那些格子。
+/// 客户端切槽位（`set_carried_item`）或（创造模式）改物品
+/// （`set_creative_mode_slot`）时同步过来，放置方块时据此判断该放什么。
+///
+/// 为什么必须镜像：`use_item_on` 里**没有**物品信息，只有「点了哪个方块、哪个面」。
+/// 手持物只能由服务端自己维护。
+#[derive(Debug, Clone)]
+pub struct Hotbar {
+    slots: [ItemStack; 9],
+    selected: usize,
+}
+
+impl Hotbar {
+    /// 用进服时下发的物品初始化（多余 9 个的截断）。
+    pub fn new(items: &[ItemStack]) -> Self {
+        let mut slots = [ItemStack::EMPTY; 9];
+        for (i, it) in items.iter().take(9).enumerate() {
+            slots[i] = *it;
+        }
+        Hotbar { slots, selected: 0 }
+    }
+
+    /// 当前手持物品。
+    pub fn held(&self) -> ItemStack {
+        self.slots[self.selected]
+    }
+
+    pub fn selected(&self) -> usize {
+        self.selected
+    }
+
+    /// 切换快捷栏槽位。越界返回 `false`（客户端发来的槽位不能全信）。
+    pub fn select(&mut self, slot: i32) -> bool {
+        if !(0..9).contains(&slot) {
+            return false;
+        }
+        self.selected = slot as usize;
+        true
+    }
+
+    /// 按 `InventoryMenu` 下标写一格：`36..=44` 对应快捷栏 `0..=8`。
+    ///
+    /// 其它下标（主背包、盔甲、副手）我们不下发也不跟踪，直接忽略。
+    pub fn set_by_menu_slot(&mut self, menu_slot: i32, stack: ItemStack) -> bool {
+        let Some(idx) = menu_slot.checked_sub(36) else {
+            return false;
+        };
+        if !(0..9).contains(&idx) {
+            return false;
+        }
+        self.slots[idx as usize] = stack;
+        true
+    }
+}
+
 /// 简单日志器：默认打到 stdout，测试里可以关掉。
 #[derive(Clone, Copy)]
-pub struct LogLevel(pub bool);
-
-impl LogLevel {
+pub struct LogLevel(pub bool);impl LogLevel {
     pub const ON: LogLevel = LogLevel(true);
     pub const OFF: LogLevel = LogLevel(false);
 
@@ -292,6 +360,23 @@ fn run_play(
         conn.write_packet(&p).map_err(|e| describe_error(&e))?;
     }
 
+    // 快捷栏：一格一个包，只发非空的（空格客户端本来就是空的）
+    let hotbar_items = provider.hotbar();
+    let hotbar = Hotbar::new(&hotbar_items);
+    for (slot, it) in hotbar_items.iter().take(9).enumerate() {
+        if it.is_empty() {
+            continue;
+        }
+        let mut w = Writer::new();
+        playpkt::write_set_player_inventory(&mut w, slot as i32, *it);
+        conn.write_packet(w.as_slice()).map_err(|e| describe_error(&e))?;
+    }
+    if hotbar_items.iter().any(|i| !i.is_empty()) {
+        let mut w = Writer::new();
+        playpkt::write_set_held_slot(&mut w, 0);
+        conn.write_packet(w.as_slice()).map_err(|e| describe_error(&e))?;
+    }
+
     // ---------- 进服同步 ----------
     let (spawn_x, spawn_y, spawn_z) = provider.spawn_position();
     let me = PeerInfo::new(player_id, name, uuid, (spawn_x, spawn_y, spawn_z));
@@ -346,6 +431,7 @@ fn run_play(
 
     let mut last_keep_alive = Instant::now();
     let mut keep_alive_id: i64 = 1;
+    let mut hotbar = hotbar;
     let mut stream = ChunkStream::new(
         ChunkPos::new((spawn_x as i32) >> 4, (spawn_z as i32) >> 4),
         provider.view_distance(),
@@ -359,6 +445,7 @@ fn run_play(
         &me,
         inbox,
         &mut stream,
+        &mut hotbar,
         &mut last_keep_alive,
         &mut keep_alive_id,
         log,
@@ -399,6 +486,7 @@ fn play_loop(
     me: &PeerInfo,
     inbox: std::sync::mpsc::Receiver<Vec<u8>>,
     chunks: &mut ChunkStream,
+    hotbar: &mut Hotbar,
     last_keep_alive: &mut Instant,
     keep_alive_id: &mut i64,
     log: LogLevel,
@@ -488,6 +576,43 @@ fn play_loop(
                         }
                     }
                     ids::ID_SB_PLAY_CLIENT_INFORMATION => {}
+                    ids::ID_SB_PLAY_SET_CARRIED_ITEM => {
+                        if let Some(slot) = playpkt::read_set_carried_item(&body) {
+                            if hotbar.select(slot) {
+                                log.info(format!("[alloy] {} 切到快捷栏 {slot}", me.name));
+                            }
+                        }
+                    }
+                    ids::ID_SB_PLAY_SET_CREATIVE_MODE_SLOT => {
+                        if let Some((slot, stack)) = playpkt::read_set_creative_mode_slot(&body) {
+                            if hotbar.set_by_menu_slot(slot, stack) {
+                                log.info(format!(
+                                    "[alloy] {} 创造模式改物品：菜单槽 {slot} → 物品 {} ×{}",
+                                    me.name, stack.item, stack.count
+                                ));
+                            }
+                        }
+                    }
+                    ids::ID_SB_PLAY_USE_ITEM_ON => {
+                        if let Some(use_on) = playpkt::read_use_item_on(&body) {
+                            let held = hotbar.held();
+                            match provider.use_item_on(use_on.pos, use_on.face, held) {
+                                Some(pkt) => {
+                                    let target = use_on.pos.relative(use_on.face);
+                                    log.info(format!(
+                                        "[alloy] {} 在 ({}, {}, {}) 放置物品 {}",
+                                        me.name, target.x, target.y, target.z, held.item
+                                    ));
+                                    registry.broadcast(pkt);
+                                }
+                                None => log.info(format!(
+                                    "[alloy] {} 右击 ({}, {}, {}) 面 {:?}，手上物品 {} 放不下",
+                                    me.name, use_on.pos.x, use_on.pos.y, use_on.pos.z,
+                                    use_on.face, held.item
+                                )),
+                            }
+                        }
+                    }
                     ids::ID_SB_PLAY_PLAYER_LOADED => {
                         log.info(format!("[alloy] {} 已加载出生区块", me.name));
                     }
@@ -978,5 +1103,69 @@ mod tests {
             "一个区块都发不出去时不该发空批次"
         );
         assert_eq!(s.sent.len(), 6, "没发出去的区块不能被记成已发送");
+    }
+
+    // ---- 快捷栏镜像 ----
+
+    fn hotbar_with(items: &[ItemStack]) -> Hotbar {
+        Hotbar::new(items)
+    }
+
+    #[test]
+    fn hotbar_starts_on_slot_zero() {
+        let h = hotbar_with(&[ItemStack::new(1, 64), ItemStack::new(10, 64)]);
+        assert_eq!(h.selected(), 0);
+        assert_eq!(h.held(), ItemStack::new(1, 64));
+    }
+
+    #[test]
+    fn hotbar_select_rejects_out_of_range() {
+        let mut h = hotbar_with(&[ItemStack::new(1, 64)]);
+        assert!(h.select(8));
+        assert_eq!(h.selected(), 8);
+        assert!(!h.select(9), "只有 9 格");
+        assert!(!h.select(-1));
+        assert_eq!(h.selected(), 8, "非法槽位不能改状态");
+    }
+
+    #[test]
+    fn hotbar_pads_short_input_and_truncates_long_input() {
+        let many: Vec<ItemStack> = (0..20).map(|i| ItemStack::new(i, 1)).collect();
+        let mut h = hotbar_with(&many);
+        // 超出 9 个的部分丢掉
+        h.select(8);
+        assert_eq!(h.held(), ItemStack::new(8, 1));
+        // 不足 9 个的部分是空的
+        let h = hotbar_with(&[ItemStack::new(1, 1)]);
+        let mut h = h;
+        h.select(5);
+        assert!(h.held().is_empty());
+    }
+
+    #[test]
+    fn creative_menu_slot_maps_hotbar_36_to_44() {
+        let mut h = hotbar_with(&[]);
+        assert!(h.set_by_menu_slot(36, ItemStack::new(1, 64)));
+        assert_eq!(h.held(), ItemStack::new(1, 64), "菜单 36 = 快捷栏 0");
+        assert!(h.set_by_menu_slot(44, ItemStack::new(2, 3)));
+        h.select(8);
+        assert_eq!(h.held(), ItemStack::new(2, 3), "菜单 44 = 快捷栏 8");
+    }
+
+    #[test]
+    fn creative_menu_slot_ignores_non_hotbar() {
+        let mut h = hotbar_with(&[]);
+        // 主背包 / 盔甲 / 副手我们不下发也不跟踪
+        for slot in [0, 9, 35, 45, 46, -1] {
+            assert!(!h.set_by_menu_slot(slot, ItemStack::new(1, 64)), "槽位 {slot} 不该被接受");
+        }
+        assert!(h.held().is_empty());
+    }
+
+    #[test]
+    fn creative_slot_can_clear_a_slot() {
+        let mut h = hotbar_with(&[ItemStack::new(1, 64)]);
+        assert!(h.set_by_menu_slot(36, ItemStack::EMPTY));
+        assert!(h.held().is_empty());
     }
 }

@@ -35,7 +35,7 @@
 | 聊天 | ✅ 全服广播，JSON 转义防注入 |
 | Java 模组 | ✅ 三套加载器 API 的事件桥 + 方块注册回流 |
 | 挖掘方块 | ✅ 全服广播 `block_update`，改动区块重发 |
-| 放置方块 | ❌ 还没接 `use_item_on` |
+| 放置方块 | ✅ `use_item_on` + 快捷栏镜像，1054 种方块物品都能放 |
 | 实体（生物/掉落物） | ❌ 只有玩家 |
 | 存档持久化 | ❌ 每次启动重新生成 |
 | 地形生成 | ❌ 只有超平坦 |
@@ -43,7 +43,7 @@
 ## 快速开始
 
 ```bash
-# 一键构建 + 跑全部测试（Rust 199 项 + Java 18 项断言）
+# 一键构建 + 跑全部测试（Rust 227 项 + Java 18 项断言）
 ./build.sh
 
 # 起服务器（一定要用 release，debug 慢 20 倍）
@@ -67,6 +67,9 @@ cd engine && cargo build --release -p alloy-server
 
 # 挖掉脚边一块方块，看服务端回 block_update
 ./target/release/alloy-probe --addr 127.0.0.1:25565 --name Digger --break 1,-61,1
+
+# 右击地表方块的上面放一块石头（手上是服务端发的快捷栏第 0 格）
+./target/release/alloy-probe --addr 127.0.0.1:25565 --name Builder --place 1,-61,1 --face up
 ```
 
 ## 目录
@@ -87,7 +90,7 @@ java/
 
 tools/
   protocol-probe 从官方 server jar 提取包 id 表、反汇编包结构、解析注册表
-  mcdata         从官方服务端导出方块表 / 实体类型表，并生成两侧代码
+  mcdata         从官方服务端导出方块表 / 物品表 / 实体类型表，并生成两侧代码
 
 TASK.md          上一轮会话的任务书（问题诊断记录，含踩坑表）
 ARCHITECTURE.md  设计约束与协议要点
@@ -100,6 +103,7 @@ ARCHITECTURE.md  设计约束与协议要点
 
 - 包 id 表：`tools/protocol-probe/extract-packets.mjs`
 - 方块状态（1196 方块 / 32366 状态）：`tools/mcdata/DumpBlocks.java`
+- 物品（1537 个，其中 1054 个是方块物品）：`tools/mcdata/DumpItems.java`
 - 实体类型（`minecraft:player` = 156）：`tools/mcdata/DumpEntityTypes.java`
 - 配置阶段的 29 个注册表：直接重放抓包内容（`.workbuddy-ai/capture-evidence/`）
 
@@ -109,6 +113,6 @@ Java 侧方块表由 Rust 侧派生（`tools/mcdata/gen-blocks.mjs`），`java/b
 ## 测试
 
 ```bash
-cd engine && cargo test     # 199 项
+cd engine && cargo test     # 227 项
 ./build.sh                  # 再加 Java 的 18 项断言
 ```

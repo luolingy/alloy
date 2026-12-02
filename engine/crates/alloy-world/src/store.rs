@@ -86,6 +86,20 @@ impl WorldStore {
         self.set_block(pos, 0)
     }
 
+    /// 放一个方块。只有目标是空气时才成功。
+    ///
+    /// 不像原版那样区分「可替换方块」（草丛、雪片、水），因为我们的世界
+    /// 只有超平坦的石/土/草，没有这些东西。要支持的话在 `is_replaceable` 里加。
+    pub fn place_block(&self, pos: BlockPos, state: u32) -> bool {
+        if state == 0 {
+            return false; // 放置空气没有意义
+        }
+        if self.block_at(pos) != 0 {
+            return false; // 已经有方块了
+        }
+        self.set_block(pos, state)
+    }
+
     /// 生成区块（生成结果 + 改动叠加）。
     pub fn generate_chunk(&self, pos: ChunkPos) -> GeneratedChunk {
         self.base
@@ -104,6 +118,10 @@ mod tests {
 
     fn store() -> WorldStore {
         WorldStore::new(7)
+    }
+
+    fn stone() -> u32 {
+        crate::first_state("minecraft:stone").expect("官方方块表里必须有 stone")
     }
 
     #[test]
@@ -173,6 +191,42 @@ mod tests {
             15,
             "挖开的洞应该是满光（这块区块重算过光照）"
         );
+    }
+
+    #[test]
+    fn place_block_only_fills_air() {
+        let w = store();
+        let surface = w.surface_y();
+        let air = BlockPos::new(1, surface + 1, 1);
+        assert!(w.place_block(air, stone()), "空气格应该能放");
+        assert_eq!(w.block_at(air), stone());
+
+        assert!(
+            !w.place_block(air, w.base.dirt),
+            "已经有方块的格子不该被覆盖"
+        );
+        assert_eq!(w.block_at(air), stone());
+    }
+
+    #[test]
+    fn place_block_refuses_air_state_and_out_of_world() {
+        let w = store();
+        let surface = w.surface_y();
+        assert!(!w.place_block(BlockPos::new(0, surface + 1, 0), 0), "不能放空气");
+        assert!(!w.place_block(BlockPos::new(0, MAX_Y + 1, 0), stone()));
+        assert_eq!(w.edit_count(), 0);
+    }
+
+    #[test]
+    fn placing_on_surface_raises_the_heightmap() {
+        let w = store();
+        let surface = w.surface_y();
+        let pos = BlockPos::new(4, surface + 1, 4);
+        assert!(w.place_block(pos, stone()));
+
+        let chunk = w.generate_chunk(ChunkPos::new(0, 0));
+        let column = (pos.z as usize) * 16 + (pos.x as usize);
+        assert_eq!(chunk.heights[column], surface + 1, "heightmap 要跟着抬起来");
     }
 
     #[test]

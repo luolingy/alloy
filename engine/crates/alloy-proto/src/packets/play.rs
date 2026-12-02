@@ -4,18 +4,18 @@
 //! `… commonPlayerSpawnInfo` → `onlineMode` → `enforcesSecureChat`。
 //! 之前写反了；两者都 false 时字节相同，所以这个错位一直没暴露。
 
-use alloy_core::{BlockPos, ChunkPos, Uuid};
+use alloy_core::{BlockPos, ChunkPos, Direction, Uuid};
 
 use crate::ids::{
     ID_PLAY_ADD_ENTITY, ID_PLAY_BLOCK_UPDATE, ID_PLAY_CHUNK_BATCH_FINISHED,
-    ID_PLAY_CHUNK_BATCH_START, ID_PLAY_DISCONNECT, ID_PLAY_FORGET_LEVEL_CHUNK,
-    ID_PLAY_GAME_EVENT, ID_PLAY_KEEP_ALIVE, ID_PLAY_LEVEL_CHUNK_WITH_LIGHT, ID_PLAY_LOGIN,
-    ID_PLAY_MOVE_ENTITY_POS, ID_PLAY_MOVE_ENTITY_POS_ROT, ID_PLAY_MOVE_ENTITY_ROT,
-    ID_PLAY_PLAYER_ABILITIES, ID_PLAY_PLAYER_INFO_REMOVE, ID_PLAY_PLAYER_INFO_UPDATE,
-    ID_PLAY_PLAYER_POSITION, ID_PLAY_REMOVE_ENTITIES, ID_PLAY_ROTATE_HEAD,
-    ID_PLAY_SET_CHUNK_CACHE_CENTER, ID_PLAY_SET_CHUNK_CACHE_RADIUS,
-    ID_PLAY_SET_DEFAULT_SPAWN_POSITION, ID_PLAY_SET_HELD_SLOT, ID_PLAY_SET_TIME,
-    ID_PLAY_SYSTEM_CHAT, ID_PLAY_TELEPORT_ENTITY,
+    ID_PLAY_CHUNK_BATCH_START, ID_PLAY_DISCONNECT,
+    ID_PLAY_FORGET_LEVEL_CHUNK, ID_PLAY_GAME_EVENT, ID_PLAY_KEEP_ALIVE,
+    ID_PLAY_LEVEL_CHUNK_WITH_LIGHT, ID_PLAY_LOGIN, ID_PLAY_MOVE_ENTITY_POS,
+    ID_PLAY_MOVE_ENTITY_POS_ROT, ID_PLAY_MOVE_ENTITY_ROT, ID_PLAY_PLAYER_ABILITIES,
+    ID_PLAY_PLAYER_INFO_REMOVE, ID_PLAY_PLAYER_INFO_UPDATE, ID_PLAY_PLAYER_POSITION,
+    ID_PLAY_REMOVE_ENTITIES, ID_PLAY_ROTATE_HEAD, ID_PLAY_SET_CHUNK_CACHE_CENTER,
+    ID_PLAY_SET_CHUNK_CACHE_RADIUS, ID_PLAY_SET_DEFAULT_SPAWN_POSITION, ID_PLAY_SET_HELD_SLOT,
+    ID_PLAY_SET_PLAYER_INVENTORY, ID_PLAY_SET_TIME, ID_PLAY_SYSTEM_CHAT, ID_PLAY_TELEPORT_ENTITY,
 };
 use crate::writer::Writer;
 
@@ -574,6 +574,166 @@ pub fn read_player_action(body: &[u8]) -> Option<(i32, BlockPos)> {
 /// `player_action` 里表示「开始破坏方块」的动作号。
 pub const ACTION_START_DESTROY_BLOCK: i32 = 0;
 
+// ---------------------------------------------------------------------------
+// 物品
+// ---------------------------------------------------------------------------
+
+/// 一个物品堆。`count == 0` 表示空格子。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ItemStack {
+    /// `minecraft:item` 注册表下标。
+    pub item: i32,
+    pub count: i32,
+}
+
+impl ItemStack {
+    pub const EMPTY: ItemStack = ItemStack { item: 0, count: 0 };
+
+    pub const fn new(item: i32, count: i32) -> Self {
+        ItemStack { item, count }
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.count <= 0
+    }
+}
+
+/// 写一个 `ItemStack`，用的是官方的 `OPTIONAL_STREAM_CODEC`。
+///
+/// 线上格式（`ItemStack.createOptionalStreamCodec` 反汇编得到）：
+/// ```text
+/// count: VarInt            // 0 = 空，到此为止
+/// item:  VarInt            // Item.STREAM_CODEC → 注册表下标
+/// patch: VarInt VarInt     // DataComponentPatch：added 数量 / removed 数量
+/// ```
+/// 我们发的都是「没有任何数据组件」的裸物品，所以 patch 是两个 0。
+pub fn write_item_stack(w: &mut Writer, stack: ItemStack) {
+    if stack.is_empty() {
+        w.varint(0);
+        return;
+    }
+    w.varint(stack.count);
+    w.varint(stack.item);
+    w.varint(0); // added components
+    w.varint(0); // removed components
+}
+
+/// `clientbound/set_player_inventory`（0x6B）：设置背包里单个槽位。
+///
+/// 槽位号就是 `Inventory` 的下标：`0..=8` 快捷栏、`9..=35` 主背包、
+/// `36..=39` 盔甲、`40` 副手。
+///
+/// 选它而不是 `container_set_content` 是因为后者要按 `InventoryMenu` 的
+/// 46 格布局整份重发，一旦布局记错客户端背包就全乱；单槽发包没有任何布局假设。
+pub fn write_set_player_inventory(w: &mut Writer, slot: i32, stack: ItemStack) {
+    w.varint(ID_PLAY_SET_PLAYER_INVENTORY);
+    w.varint(slot);
+    write_item_stack(w, stack);
+}
+
+// ---------------------------------------------------------------------------
+// use_item_on（放置方块）
+// ---------------------------------------------------------------------------
+
+/// `serverbound/use_item_on` 的解析结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UseItemOn {
+    /// 0 = 主手，1 = 副手（`InteractionHand` 枚举）。
+    pub hand: i32,
+    /// 被点击的方块。
+    pub pos: BlockPos,
+    /// 点击的是哪个面（`Direction` 枚举，Down=0 … East=5）。
+    pub face: Direction,
+    /// 客户端自增的交互序号，原版会拿来回 `ack_block_change`；我们忽略。
+    pub sequence: i32,
+}
+
+/// 从 `serverbound/use_item_on` 里取出点击信息。
+///
+/// 26.2 字段序：`hand(VarInt enum)` → `blockHit(BlockHitResult)` → `sequence(VarInt)`，
+/// 其中 `BlockHitResult` 是
+/// `pos(BlockPos i64)` → `direction(VarInt enum)` → `x/y/z(3×f32)` → `inside(bool)` → `worldBorder(bool)`。
+pub fn read_use_item_on(body: &[u8]) -> Option<UseItemOn> {
+    let mut r = crate::reader::Reader::new(body);
+    let _id = r.varint().ok()?;
+    let hand = r.varint().ok()?;
+    let pos = r.block_pos().ok()?;
+    let face = match r.varint().ok()? {
+        0 => Direction::Down,
+        1 => Direction::Up,
+        2 => Direction::North,
+        3 => Direction::South,
+        4 => Direction::West,
+        5 => Direction::East,
+        _ => return None,
+    };
+    // 三个浮点偏移 + 两个 bool 我们不关心，但要跳过才能读到 sequence
+    let _hit_x = r.f32().ok()?;
+    let _hit_y = r.f32().ok()?;
+    let _hit_z = r.f32().ok()?;
+    let _inside = r.u8().ok()?;
+    let _world_border = r.u8().ok()?;
+    let sequence = r.varint().ok()?;
+    Some(UseItemOn { hand, pos, face, sequence })
+}
+
+/// 构造一条 `serverbound/use_item_on`（测试客户端用）。
+///
+/// 点击偏移取方块中心（0.5, 0.5, 0.5），`inside = true`。
+pub fn write_sb_use_item_on(w: &mut Writer, pos: BlockPos, face: Direction, sequence: i32) {
+    w.varint(crate::ids::ID_SB_PLAY_USE_ITEM_ON);
+    w.varint(0); // hand = MAIN_HAND
+    w.block_pos(pos);
+    w.varint(face as i32);
+    w.f32(0.5);
+    w.f32(0.5);
+    w.f32(0.5);
+    w.u8(1); // inside
+    w.u8(0); // world_border_hit
+    w.varint(sequence);
+}
+
+// ---------------------------------------------------------------------------
+// 快捷栏切换 / 创造模式改物品
+// ---------------------------------------------------------------------------
+
+/// 读 `serverbound/set_carried_item`（0x35）：只有一个 `short` 槽位号。
+pub fn read_set_carried_item(body: &[u8]) -> Option<i32> {
+    let mut r = crate::reader::Reader::new(body);
+    let _id = r.varint().ok()?;
+    let slot = r.i16().ok()?;
+    Some(slot as i32)
+}
+
+/// 读 `serverbound/set_creative_mode_slot`（0x38）：`short slot` + `ItemStack`。
+///
+/// 槽位用的是 `InventoryMenu` 的下标：`36..=44` 是快捷栏 0..8，`45` 是副手。
+/// 返回 `(slot, stack)`，`stack` 为空表示这一格被清空。
+pub fn read_set_creative_mode_slot(body: &[u8]) -> Option<(i32, ItemStack)> {
+    let mut r = crate::reader::Reader::new(body);
+    let _id = r.varint().ok()?;
+    let slot = r.i16().ok()? as i32;
+    let stack = read_item_stack(&mut r)?;
+    Some((slot, stack))
+}
+
+/// 读一个 `ItemStack`（`OPTIONAL_STREAM_CODEC`），与 [`write_item_stack`] 对称。
+pub fn read_item_stack(r: &mut crate::reader::Reader<'_>) -> Option<ItemStack> {
+    let count = r.varint().ok()?;
+    if count <= 0 {
+        return Some(ItemStack::EMPTY);
+    }
+    let item = r.varint().ok()?;
+    // DataComponentPatch：added / removed 两个数量。我们只认「都是 0」的裸物品，
+    // 带组件的一律当空 —— 与其猜组件内容，不如明确不支持。
+    let added = r.varint().ok()?;
+    let removed = r.varint().ok()?;
+    if added != 0 || removed != 0 {
+        return None;
+    }
+    Some(ItemStack { item, count })
+}
+
 /// 光照数据（`ClientboundLightUpdatePacketData`）。#[derive(Debug, Clone, Default)]
 pub struct LightData {
     pub sky_mask: Vec<i64>,
@@ -991,5 +1151,105 @@ mod tests {
             chat_component("Alice", "hi"),
             r#"{"text":"<Alice> hi"}"#
         );
+    }
+
+    #[test]
+    fn empty_item_stack_is_a_single_zero() {
+        let mut w = Writer::new();
+        write_item_stack(&mut w, ItemStack::EMPTY);
+        assert_eq!(w.as_slice(), &[0]);
+    }
+
+    #[test]
+    fn item_stack_is_count_id_and_empty_patch() {
+        // 64 个 stone（item id = 1，方块状态 1）
+        let mut w = Writer::new();
+        write_item_stack(&mut w, ItemStack::new(1, 64));
+        assert_eq!(w.as_slice(), &[64, 1, 0, 0]);
+    }
+
+    #[test]
+    fn set_player_inventory_layout() {
+        // 快捷栏第 0 格放 64 个 stone
+        let mut w = Writer::new();
+        write_set_player_inventory(&mut w, 0, ItemStack::new(1, 64));
+        let b = w.as_slice();
+        assert_eq!(b[0], ID_PLAY_SET_PLAYER_INVENTORY as u8);
+        assert_eq!(b[1], 0, "slot");
+        assert_eq!(&b[2..], &[64, 1, 0, 0], "count | item | 空 patch");
+    }
+
+    #[test]
+    fn set_player_inventory_can_clear_a_slot() {
+        let mut w = Writer::new();
+        write_set_player_inventory(&mut w, 8, ItemStack::EMPTY);
+        assert_eq!(&w.as_slice()[1..], &[8, 0]);
+    }
+
+    #[test]
+    fn use_item_on_roundtrip() {
+        let pos = BlockPos::new(10, -60, -3);
+        let mut w = Writer::new();
+        write_sb_use_item_on(&mut w, pos, Direction::East, 7);
+        let got = read_use_item_on(w.as_slice()).expect("应该能解出来");
+        assert_eq!(
+            got,
+            UseItemOn { hand: 0, pos, face: Direction::East, sequence: 7 }
+        );
+    }
+
+    #[test]
+    fn use_item_on_rejects_unknown_face() {
+        // face 越界（6）不能让服务端 panic 或错位放置
+        let mut w = Writer::new();
+        w.varint(crate::ids::ID_SB_PLAY_USE_ITEM_ON);
+        w.varint(0);
+        w.block_pos(BlockPos::new(0, 0, 0));
+        w.varint(6);
+        assert!(read_use_item_on(w.as_slice()).is_none());
+    }
+
+    #[test]
+    fn read_set_carried_item_takes_the_short_slot() {
+        let mut w = Writer::new();
+        w.varint(crate::ids::ID_SB_PLAY_SET_CARRIED_ITEM);
+        w.i16(7);
+        assert_eq!(read_set_carried_item(w.as_slice()), Some(7));
+    }
+
+    #[test]
+    fn read_set_creative_mode_slot_reads_a_plain_stack() {
+        let mut w = Writer::new();
+        w.varint(crate::ids::ID_SB_PLAY_SET_CREATIVE_MODE_SLOT);
+        w.i16(38); // 快捷栏第 2 格
+        write_item_stack(&mut w, ItemStack::new(1, 12));
+        assert_eq!(
+            read_set_creative_mode_slot(w.as_slice()),
+            Some((38, ItemStack::new(1, 12)))
+        );
+    }
+
+    #[test]
+    fn read_item_stack_rejects_stacks_with_components() {
+        // 带数据组件的物品（比如附魔书）我们不解析组件内容，宁可当空也不猜
+        let mut w = Writer::new();
+        w.varint(1); // count
+        w.varint(5); // item
+        w.varint(2); // 2 个 added component
+        w.varint(0);
+        let mut r = crate::reader::Reader::new(w.as_slice());
+        assert!(read_item_stack(&mut r).is_none());
+    }
+
+    #[test]
+    fn use_item_on_places_against_the_clicked_face() {
+        let target = BlockPos::new(3, 5, 7);
+        // 客户端点的是 target 的上面 → 新方块落在 target 正上方
+        assert_eq!(target.relative(Direction::Up), BlockPos::new(3, 6, 7));
+        assert_eq!(target.relative(Direction::Down), BlockPos::new(3, 4, 7));
+        assert_eq!(target.relative(Direction::North), BlockPos::new(3, 5, 6));
+        assert_eq!(target.relative(Direction::South), BlockPos::new(3, 5, 8));
+        assert_eq!(target.relative(Direction::West), BlockPos::new(2, 5, 7));
+        assert_eq!(target.relative(Direction::East), BlockPos::new(4, 5, 7));
     }
 }

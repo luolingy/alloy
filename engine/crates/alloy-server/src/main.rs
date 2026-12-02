@@ -8,11 +8,26 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use alloy_core::{BlockPos, ChunkPos, Uuid};
+use alloy_core::{BlockPos, ChunkPos, Direction, Uuid};
 use alloy_net::{run_server, LogLevel, WorldProvider};
-use alloy_proto::packets::play::{self as playpkt, GameEvent, SpawnInfo};
+use alloy_proto::packets::play::{self as playpkt, GameEvent, ItemStack, SpawnInfo};
 use alloy_proto::Writer;
 use alloy_world::{GeneratedChunk, WorldStore};
+
+/// 进服时塞进快捷栏的方块（`minecraft:item` 注册名）。
+///
+/// 必须给物品：客户端手上没方块就不会发 `use_item_on`，服务端也就无从响应放置。
+const STARTER_HOTBAR: [&str; 9] = [
+    "minecraft:stone",
+    "minecraft:dirt",
+    "minecraft:grass_block",
+    "minecraft:oak_planks",
+    "minecraft:cobblestone",
+    "minecraft:glass",
+    "minecraft:sandstone",
+    "minecraft:oak_log",
+    "minecraft:bricks",
+];
 
 /// 命令行配置。
 #[derive(Debug, Clone)]
@@ -197,8 +212,29 @@ impl WorldProvider for AlloyServer {
         Some(w.into_vec())
     }
 
-    fn on_player_join(&self, name: &str, _uuid: Uuid) -> Vec<Vec<u8>> {
+    fn hotbar(&self) -> Vec<ItemStack> {
+        STARTER_HOTBAR
+            .iter()
+            .filter_map(|name| alloy_world::find_item(name).map(|id| ItemStack::new(id as i32, 64)))
+            .collect()
+    }
+
+    fn use_item_on(&self, pos: BlockPos, face: Direction, held: ItemStack) -> Option<Vec<u8>> {
+        // 手上不是方块物品就什么都不放（剑、苹果等）
+        let state = alloy_world::places_block(held.item)?;
+        // 原版语义：新方块放在「被点击方块的被点击面外侧」
+        let target = pos.relative(face);
+        if !self.world.place_block(target, state) {
+            return None; // 那里已经有方块了，或者超出世界高度
+        }
+        self.invalidate_chunk(target.chunk());
+
         let mut w = Writer::new();
+        playpkt::write_block_update(&mut w, target, state);
+        Some(w.into_vec())
+    }
+
+    fn on_player_join(&self, name: &str, _uuid: Uuid) -> Vec<Vec<u8>> {        let mut w = Writer::new();
         playpkt::write_system_chat(
             &mut w,
             &format!(r#"{{"text":"{name} 加入了游戏","color":"yellow"}}"#),
@@ -380,6 +416,76 @@ mod tests {
         let s = server();
         assert!(s.break_block(BlockPos::new(0, alloy_core::MAX_Y + 5, 0)).is_none());
         assert_eq!(s.world.edit_count(), 0);
+    }
+
+    #[test]
+    fn hotbar_is_nine_placeable_blocks() {
+        let s = server();
+        let bar = s.hotbar();
+        assert_eq!(bar.len(), 9, "快捷栏正好 9 格");
+        for (i, it) in bar.iter().enumerate() {
+            assert!(!it.is_empty(), "第 {i} 格不该是空的");
+            assert_eq!(it.count, 64);
+            assert!(
+                alloy_world::places_block(it.item).is_some(),
+                "第 {i} 格（物品 {}）必须能放置",
+                it.item
+            );
+        }
+    }
+
+    #[test]
+    fn use_item_on_places_against_the_clicked_face() {
+        let s = server();
+        let surface = s.world.surface_y();
+        let clicked = BlockPos::new(2, surface, 2);
+        let stone_item = alloy_world::find_item("minecraft:stone").unwrap() as i32;
+        let stone_state = alloy_world::first_state("minecraft:stone").unwrap();
+
+        // 点地表方块的上面 → 新方块落在它上方
+        let packet = s
+            .use_item_on(clicked, Direction::Up, ItemStack::new(stone_item, 64))
+            .expect("应该能放上去");
+        assert_eq!(packet[0] as i32, alloy_proto::ids::ID_PLAY_BLOCK_UPDATE);
+
+        let mut r = Reader::new(&packet[1..]);
+        assert_eq!(r.block_pos().unwrap(), BlockPos::new(2, surface + 1, 2));
+        assert_eq!(r.varint().unwrap(), stone_state as i32);
+        assert_eq!(s.world.block_at(BlockPos::new(2, surface + 1, 2)), stone_state);
+    }
+
+    #[test]
+    fn use_item_on_refuses_non_block_items_and_occupied_cells() {
+        let s = server();
+        let surface = s.world.surface_y();
+        let clicked = BlockPos::new(3, surface, 3);
+        let stone_item = alloy_world::find_item("minecraft:stone").unwrap() as i32;
+
+        // 手里拿剑：什么都不放
+        let sword = alloy_world::find_item("minecraft:diamond_sword").unwrap() as i32;
+        assert!(s.use_item_on(clicked, Direction::Up, ItemStack::new(sword, 1)).is_none());
+
+        // 目标格已经有方块（点地表方块的下方 = 泥土）：不能覆盖
+        assert!(s.use_item_on(clicked, Direction::Down, ItemStack::new(stone_item, 64)).is_none());
+        assert_eq!(s.world.edit_count(), 0);
+    }
+
+    #[test]
+    fn placing_drops_the_chunk_cache() {
+        let s = server();
+        let surface = s.world.surface_y();
+        let _ = s.cached_chunk(ChunkPos::new(0, 0));
+        assert_eq!(s.cached_chunk_count(), 1);
+
+        let stone_item = alloy_world::find_item("minecraft:stone").unwrap() as i32;
+        s.use_item_on(
+            BlockPos::new(1, surface, 1),
+            Direction::Up,
+            ItemStack::new(stone_item, 64),
+        )
+        .expect("应该能放");
+
+        assert_eq!(s.cached_chunk_count(), 0, "放置也要让区块缓存失效");
     }
 
     #[test]

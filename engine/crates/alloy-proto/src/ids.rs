@@ -44,6 +44,8 @@ pub const ID_PLAY_ADD_ENTITY: i32 = 0x00;
 pub const ID_PLAY_BLOCK_UPDATE: i32 = 0x07;
 pub const ID_PLAY_CHUNK_BATCH_FINISHED: i32 = 0x0A;
 pub const ID_PLAY_CHUNK_BATCH_START: i32 = 0x0B;
+pub const ID_PLAY_CONTAINER_SET_CONTENT: i32 = 0x11;
+pub const ID_PLAY_SET_PLAYER_INVENTORY: i32 = 0x6B;
 pub const ID_PLAY_FORGET_LEVEL_CHUNK: i32 = 0x24;
 pub const ID_PLAY_MOVE_ENTITY_POS: i32 = 0x34;
 pub const ID_PLAY_MOVE_ENTITY_POS_ROT: i32 = 0x35;
@@ -82,6 +84,9 @@ pub const ID_SB_PLAY_PLAYER_ACTION: i32 = 0x29;
 pub const ID_SB_PLAY_PLAYER_LOADED: i32 = 0x2C;
 pub const ID_SB_PLAY_PONG: i32 = 0x2D;
 pub const ID_SB_PLAY_SWING: i32 = 0x3F;
+pub const ID_SB_PLAY_USE_ITEM_ON: i32 = 0x42;
+pub const ID_SB_PLAY_SET_CARRIED_ITEM: i32 = 0x35;
+pub const ID_SB_PLAY_SET_CREATIVE_MODE_SLOT: i32 = 0x38;
 
 /// 压缩阈值：与官方服务端一致（256）。
 pub const COMPRESSION_THRESHOLD: i32 = 256;
@@ -118,6 +123,8 @@ mod tests {
             (Stage::Configuration, Flow::Serverbound, "serverbound_pong", ID_SB_CFG_PONG),
             (Stage::Configuration, Flow::Serverbound, "serverbound_select_known_packs", ID_SB_CFG_SELECT_KNOWN_PACKS),
             (Stage::Play, Flow::Clientbound, "clientbound_keep_alive", ID_PLAY_KEEP_ALIVE),
+            (Stage::Play, Flow::Clientbound, "clientbound_container_set_content", ID_PLAY_CONTAINER_SET_CONTENT),
+            (Stage::Play, Flow::Clientbound, "clientbound_set_player_inventory", ID_PLAY_SET_PLAYER_INVENTORY),
             (Stage::Play, Flow::Clientbound, "clientbound_level_chunk_with_light", ID_PLAY_LEVEL_CHUNK_WITH_LIGHT),
             (Stage::Play, Flow::Clientbound, "clientbound_login", ID_PLAY_LOGIN),
             (Stage::Play, Flow::Clientbound, "clientbound_game_event", ID_PLAY_GAME_EVENT),
@@ -138,6 +145,9 @@ mod tests {
             (Stage::Play, Flow::Serverbound, "serverbound_move_player_packet$pos_rot", ID_SB_PLAY_MOVE_PLAYER_POS_ROT),
             (Stage::Play, Flow::Serverbound, "serverbound_player_loaded", ID_SB_PLAY_PLAYER_LOADED),
             (Stage::Play, Flow::Serverbound, "serverbound_pong", ID_SB_PLAY_PONG),
+            (Stage::Play, Flow::Serverbound, "serverbound_use_item_on", ID_SB_PLAY_USE_ITEM_ON),
+            (Stage::Play, Flow::Serverbound, "serverbound_set_carried_item", ID_SB_PLAY_SET_CARRIED_ITEM),
+            (Stage::Play, Flow::Serverbound, "serverbound_set_creative_mode_slot", ID_SB_PLAY_SET_CREATIVE_MODE_SLOT),
         ];
 
         for (stage, flow, name, expected) in cases {
