@@ -10,7 +10,7 @@ use alloy_proto::packets::play::LightData;
 
 use crate::chunk::{encode_heightmaps, encode_sections, Section, SECTION_COUNT_USIZE};
 use crate::generated_blocks;
-use crate::light::{compute_sky_light, SkyLight, LIGHT_LAYERS};
+use crate::light::{compute_sky_light_region, SkyLight, LIGHT_LAYERS};
 
 /// 平原生物群系在 `minecraft:worldgen/biome` 注册表里的下标（抓包实测 40）。
 pub const BIOME_PLAINS: u32 = 40;
@@ -130,9 +130,9 @@ impl FlatWorld {
             }
         }
 
-        // 光照
-        let light = compute_sky_light(|x, y, z| {
-            opacity_of_state(block_at(origin_x + x as i32, y, origin_z + z as i32))
+        // 光照：向四周多看一圈，否则区块边界会出现一条硬边（隔壁区块的光进不来）
+        let light = compute_sky_light_region(origin_x, origin_z, 1, |wx, y, wz| {
+            opacity_of_state(block_at(wx, y, wz))
         });
 
         GeneratedChunk {
@@ -188,29 +188,37 @@ impl GeneratedChunk {
 
     /// 光照数据（26 层掩码 + 天空光数组）。
     pub fn light_data(&self) -> LightData {
-        let sky_mask = self.light.non_empty_mask();
-        let empty_sky_mask = self.light.empty_mask();
+        sky_light_data(&self.light)
+    }
+}
 
-        // 只为「非空」的层发数组，顺序与掩码里置位的顺序一致
-        let mut sky_arrays = Vec::new();
-        for layer in 0..LIGHT_LAYERS {
-            if sky_mask
-                .get(layer / 64)
-                .map(|w| (*w as u64 >> (layer % 64)) & 1 == 1)
-                .unwrap_or(false)
-            {
-                sky_arrays.push(self.light.pack_layer(layer));
-            }
-        }
+/// 把一个区块的天空光编成线上格式。
+///
+/// 整块下发（`level_chunk_with_light`）和改方块后补发（`light_update`）
+/// 共用这一份编码，两边不会漂移。
+pub fn sky_light_data(light: &SkyLight) -> LightData {
+    let sky_mask = light.non_empty_mask();
+    let empty_sky_mask = light.empty_mask();
 
-        LightData {
-            sky_mask,
-            block_mask: Vec::new(),
-            empty_sky_mask,
-            empty_block_mask: all_layers_mask(),
-            sky_arrays,
-            block_arrays: Vec::new(),
+    // 只为「非空」的层发数组，顺序与掩码里置位的顺序一致
+    let mut sky_arrays = Vec::new();
+    for layer in 0..LIGHT_LAYERS {
+        if sky_mask
+            .get(layer / 64)
+            .map(|w| (*w as u64 >> (layer % 64)) & 1 == 1)
+            .unwrap_or(false)
+        {
+            sky_arrays.push(light.pack_layer(layer));
         }
+    }
+
+    LightData {
+        sky_mask,
+        block_mask: Vec::new(),
+        empty_sky_mask,
+        empty_block_mask: all_layers_mask(),
+        sky_arrays,
+        block_arrays: Vec::new(),
     }
 }
 

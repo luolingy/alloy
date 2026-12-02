@@ -11,9 +11,9 @@ pub mod world;
 pub use chunk::{Section, SECTION_VOLUME};
 pub use generated_blocks::{block_of_state, first_state, BlockDef, BLOCKS, STATE_COUNT};
 pub use generated_items::{find as find_item, item, places_block, ItemDef, ITEMS, ITEM_COUNT};
-pub use light::{compute_sky_light, SkyLight, LIGHT_LAYERS};
-pub use store::WorldStore;
-pub use world::{FlatWorld, GeneratedChunk};
+pub use light::{compute_sky_light, compute_sky_light_region, SkyLight, LIGHT_LAYERS};
+pub use store::{chunks_affected_by, WorldStore};
+pub use world::{sky_light_data, FlatWorld, GeneratedChunk};
 
 use alloy_proto::packets::config;
 use alloy_proto::Writer;
