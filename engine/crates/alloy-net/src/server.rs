@@ -63,6 +63,14 @@ pub trait WorldProvider: Send + Sync + 'static {
     fn use_item_on(&self, _pos: alloy_core::BlockPos, _face: Direction, _held: ItemStack) -> Option<Vec<u8>> {
         None
     }
+    /// 方块改动之后要补发的光照包（0～4 个区块）。
+    ///
+    /// 光照是跨区块的：改动落在区块边界时邻居靠边那一列也会变，
+    /// 已经在世界里的客户端只收到 `block_update` 是不够的，光会停在改之前。
+    /// 返回空表示「这个提供者不管光照」（默认实现）。
+    fn light_updates(&self, _pos: alloy_core::BlockPos) -> Vec<Vec<u8>> {
+        Vec::new()
+    }
     /// 玩家进服事件（模组监听用），返回要额外发送的包。
     fn on_player_join(&self, _name: &str, _uuid: Uuid) -> Vec<Vec<u8>> {
         Vec::new()
@@ -566,6 +574,10 @@ fn play_loop(
                                         // 挖掘者自己也要收（客户端在创造模式下是本地预测的，
                                         // 但别的玩家必须靠这个包才能看到变化）
                                         registry.broadcast(pkt);
+                                        // 光照跟着变：贴边/角上会牵连邻居，逐个补发
+                                        for light in provider.light_updates(pos) {
+                                            registry.broadcast(light);
+                                        }
                                     }
                                     None => log.info(format!(
                                         "[alloy] {} 试图挖掘 ({}, {}, {}) 但世界不可修改",
@@ -604,6 +616,10 @@ fn play_loop(
                                         me.name, target.x, target.y, target.z, held.item
                                     ));
                                     registry.broadcast(pkt);
+                                    // 放方块会把光挡住，同样要补发受影响区块的光照
+                                    for light in provider.light_updates(target) {
+                                        registry.broadcast(light);
+                                    }
                                 }
                                 None => log.info(format!(
                                     "[alloy] {} 右击 ({}, {}, {}) 面 {:?}，手上物品 {} 放不下",

@@ -205,11 +205,27 @@ impl WorldProvider for AlloyServer {
             return None; // 本来就是空气，或者坐标越界
         }
         // ★ 改动过的区块必须让缓存失效，否则玩家重进还会看到旧地形
-        self.invalidate_chunk(pos.chunk());
+        self.invalidate_around(pos);
 
         let mut w = Writer::new();
         playpkt::write_block_update(&mut w, pos, 0); // 0 = 空气
         Some(w.into_vec())
+    }
+
+    /// 改方块之后补发光照。
+    ///
+    /// 光只算受影响的那几个区块（贴边时 2 个、角上 4 个），
+    /// 不重新编码方块段 —— 方块客户端已经有了，缺的只是光。
+    fn light_updates(&self, pos: BlockPos) -> Vec<Vec<u8>> {
+        alloy_world::chunks_affected_by(pos)
+            .into_iter()
+            .map(|chunk| {
+                let mut w = Writer::new();
+                let light = alloy_world::sky_light_data(&self.world.sky_light(chunk));
+                playpkt::write_light_update(&mut w, chunk, &light);
+                w.into_vec()
+            })
+            .collect()
     }
 
     fn hotbar(&self) -> Vec<ItemStack> {
@@ -227,7 +243,7 @@ impl WorldProvider for AlloyServer {
         if !self.world.place_block(target, state) {
             return None; // 那里已经有方块了，或者超出世界高度
         }
-        self.invalidate_chunk(target.chunk());
+        self.invalidate_around(target);
 
         let mut w = Writer::new();
         playpkt::write_block_update(&mut w, target, state);
@@ -273,9 +289,16 @@ impl AlloyServer {
         self.chunks.lock().unwrap().len()
     }
 
-    /// 丢掉某个区块的缓存（方块被改动时必须调）。
-    fn invalidate_chunk(&self, pos: ChunkPos) {
-        self.chunks.lock().unwrap().remove(&pos);
+    /// 丢掉一个方块改动波及的**所有**区块缓存。
+    ///
+    /// 不只是它自己那块：光照外扩一格，贴边（甚至角上）的改动会让邻居的
+    /// 光也变，邻居的缓存包同样是旧的。名单由
+    /// [`alloy_world::chunks_affected_by`] 给，和标脏用的是同一份逻辑。
+    fn invalidate_around(&self, pos: BlockPos) {
+        let mut cache = self.chunks.lock().unwrap();
+        for chunk in alloy_world::chunks_affected_by(pos) {
+            cache.remove(&chunk);
+        }
     }
 
     /// 中心区块周围 (2r+1)² 个区块，按距中心由近到远排序。
@@ -486,6 +509,73 @@ mod tests {
         .expect("应该能放");
 
         assert_eq!(s.cached_chunk_count(), 0, "放置也要让区块缓存失效");
+    }
+
+    #[test]
+    fn border_edit_drops_the_neighbour_cache_too() {
+        let s = server();
+        let surface = s.world.surface_y();
+        let _ = s.cached_chunk(ChunkPos::new(0, 0));
+        let _ = s.cached_chunk(ChunkPos::new(1, 0));
+        assert_eq!(s.cached_chunk_count(), 2);
+
+        // 区块 0 的最右一列：邻居区块 1 靠边那一列的光会跟着变
+        s.break_block(BlockPos::new(15, surface, 8)).expect("应该能挖");
+
+        assert_eq!(s.cached_chunk_count(), 0, "邻居的缓存包也是旧的，必须一起丢");
+    }
+
+    #[test]
+    fn light_updates_follow_the_block_position() {
+        let s = server();
+        let surface = s.world.surface_y();
+
+        // 区块中间：只补自己那一块
+        let center = s.light_updates(BlockPos::new(8, surface, 8));
+        assert_eq!(center.len(), 1);
+        assert_eq!(center[0][0] as i32, alloy_proto::ids::ID_PLAY_LIGHT_UPDATE);
+
+        // 区块角上：自己 + 两个正交邻居 + 斜邻居
+        let corner = s.light_updates(BlockPos::new(0, surface, 0));
+        assert_eq!(corner.len(), 4, "角上的改动波及四个区块");
+
+        // 每个包都必须是「VarInt x | VarInt z | 光照体」，且坐标能解出来
+        let mut coords: Vec<(i32, i32)> = corner
+            .iter()
+            .map(|p| {
+                let mut r = Reader::new(&p[1..]);
+                (r.varint().unwrap(), r.varint().unwrap())
+            })
+            .collect();
+        coords.sort();
+        assert_eq!(coords, vec![(-1, -1), (-1, 0), (0, -1), (0, 0)]);
+    }
+
+    #[test]
+    fn light_update_matches_the_chunk_packet_light() {
+        // 补发的光必须和整块下发时的光逐字节一致，否则玩家会看到「挖完变亮、
+        // 走开再回来又变回去」的抖动。
+        let s = server();
+        let surface = s.world.surface_y();
+        s.break_block(BlockPos::new(15, surface, 8)).expect("应该能挖");
+
+        let updates = s.light_updates(BlockPos::new(15, surface, 8));
+        let update = updates
+            .iter()
+            .find(|p| {
+                let mut r = Reader::new(&p[1..]);
+                (r.varint().unwrap(), r.varint().unwrap()) == (1, 0)
+            })
+            .expect("必须有区块 (1,0) 的补发");
+
+        let chunk_packet = s.cached_chunk(ChunkPos::new(1, 0));
+        // 整块包以光照体结尾，长度可以直接从补发包推出来（去掉 id + 两个 VarInt 坐标）
+        let light_len = update.len() - 3;
+        assert_eq!(
+            &chunk_packet[chunk_packet.len() - light_len..],
+            &update[3..],
+            "两条路径的光照体必须逐字节相同"
+        );
     }
 
     #[test]

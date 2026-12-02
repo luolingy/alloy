@@ -57,6 +57,8 @@ pub const ID_PLAY_ROTATE_HEAD: i32 = 0x52;
 pub const ID_PLAY_TELEPORT_ENTITY: i32 = 0x7C;
 pub const ID_PLAY_KEEP_ALIVE: i32 = 0x2B;
 pub const ID_PLAY_LEVEL_CHUNK_WITH_LIGHT: i32 = 0x2C;
+/// 改方块后单独补发光照（`clientbound/light_update`）。
+pub const ID_PLAY_LIGHT_UPDATE: i32 = 0x2F;
 pub const ID_PLAY_LOGIN: i32 = 0x30;
 pub const ID_PLAY_GAME_EVENT: i32 = 0x25;
 pub const ID_PLAY_DISCONNECT: i32 = 0x1F;
@@ -126,6 +128,7 @@ mod tests {
             (Stage::Play, Flow::Clientbound, "clientbound_container_set_content", ID_PLAY_CONTAINER_SET_CONTENT),
             (Stage::Play, Flow::Clientbound, "clientbound_set_player_inventory", ID_PLAY_SET_PLAYER_INVENTORY),
             (Stage::Play, Flow::Clientbound, "clientbound_level_chunk_with_light", ID_PLAY_LEVEL_CHUNK_WITH_LIGHT),
+            (Stage::Play, Flow::Clientbound, "clientbound_light_update", ID_PLAY_LIGHT_UPDATE),
             (Stage::Play, Flow::Clientbound, "clientbound_login", ID_PLAY_LOGIN),
             (Stage::Play, Flow::Clientbound, "clientbound_game_event", ID_PLAY_GAME_EVENT),
             (Stage::Play, Flow::Clientbound, "clientbound_disconnect", ID_PLAY_DISCONNECT),

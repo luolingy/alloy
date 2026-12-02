@@ -10,7 +10,7 @@ use crate::ids::{
     ID_PLAY_ADD_ENTITY, ID_PLAY_BLOCK_UPDATE, ID_PLAY_CHUNK_BATCH_FINISHED,
     ID_PLAY_CHUNK_BATCH_START, ID_PLAY_DISCONNECT,
     ID_PLAY_FORGET_LEVEL_CHUNK, ID_PLAY_GAME_EVENT, ID_PLAY_KEEP_ALIVE,
-    ID_PLAY_LEVEL_CHUNK_WITH_LIGHT, ID_PLAY_LOGIN, ID_PLAY_MOVE_ENTITY_POS,
+    ID_PLAY_LEVEL_CHUNK_WITH_LIGHT, ID_PLAY_LIGHT_UPDATE, ID_PLAY_LOGIN, ID_PLAY_MOVE_ENTITY_POS,
     ID_PLAY_MOVE_ENTITY_POS_ROT, ID_PLAY_MOVE_ENTITY_ROT, ID_PLAY_PLAYER_ABILITIES,
     ID_PLAY_PLAYER_INFO_REMOVE, ID_PLAY_PLAYER_INFO_UPDATE, ID_PLAY_PLAYER_POSITION,
     ID_PLAY_REMOVE_ENTITIES, ID_PLAY_ROTATE_HEAD, ID_PLAY_SET_CHUNK_CACHE_CENTER,
@@ -745,6 +745,28 @@ pub struct LightData {
     pub block_arrays: Vec<Vec<u8>>,
 }
 
+/// `ClientboundLightUpdatePacketData` 的线上布局。
+///
+/// 这个结构被两个包共用：`level_chunk_with_light`（整块带光下发）和
+/// `light_update`（只补发光照）。反汇编确认两处 `write` 逐字节相同：
+/// 4 个 bitset + 两个 collection（每个元素又是 VarInt 长度 + 数据）。
+fn write_light_body(w: &mut Writer, light: &LightData) {
+    w.bitset(&light.sky_mask);
+    w.bitset(&light.block_mask);
+    w.bitset(&light.empty_sky_mask);
+    w.bitset(&light.empty_block_mask);
+    w.varint(light.sky_arrays.len() as i32);
+    for a in &light.sky_arrays {
+        w.varint(a.len() as i32);
+        w.bytes(a);
+    }
+    w.varint(light.block_arrays.len() as i32);
+    for a in &light.block_arrays {
+        w.varint(a.len() as i32);
+        w.bytes(a);
+    }
+}
+
 /// `clientbound/level_chunk_with_light`（0x2C）。
 ///
 /// `sections` 是已经按 1.21.5+ 格式拼好的 section 字节流：
@@ -766,20 +788,21 @@ pub fn write_level_chunk_with_light(
     w.bytes(sections);
     w.varint(0); // 方块实体列表为空
     // ClientboundLightUpdatePacketData
-    w.bitset(&light.sky_mask);
-    w.bitset(&light.block_mask);
-    w.bitset(&light.empty_sky_mask);
-    w.bitset(&light.empty_block_mask);
-    w.varint(light.sky_arrays.len() as i32);
-    for a in &light.sky_arrays {
-        w.varint(a.len() as i32);
-        w.bytes(a);
-    }
-    w.varint(light.block_arrays.len() as i32);
-    for a in &light.block_arrays {
-        w.varint(a.len() as i32);
-        w.bytes(a);
-    }
+    write_light_body(w, light);
+}
+
+/// `clientbound/light_update`（0x2F）：只补发一个区块的光照。
+///
+/// 反汇编确认字段序是 `VarInt x | VarInt z | LightUpdatePacketData`，
+/// 注意区块坐标是 **VarInt**（不是整块包里的 i32），后面那段与整块包完全一致。
+///
+/// 用途：玩家挖/放方块之后，受影响的区块（含跨区块的邻居）要单独补一发光照，
+/// 否则已经进了世界的客户端看到的是改之前的光。
+pub fn write_light_update(w: &mut Writer, pos: ChunkPos, light: &LightData) {
+    w.varint(ID_PLAY_LIGHT_UPDATE);
+    w.varint(pos.x);
+    w.varint(pos.z);
+    write_light_body(w, light);
 }
 
 #[cfg(test)]
@@ -898,6 +921,62 @@ mod tests {
         assert_eq!(r.varint().unwrap(), 0); // 方块实体数
         assert_eq!(r.bitset().unwrap(), vec![1, 2]);
         assert_eq!(r.bitset().unwrap(), Vec::<i64>::new());
+    }
+
+    #[test]
+    fn light_update_starts_with_varint_chunk_coords() {
+        let light = LightData {
+            sky_mask: vec![0b11],
+            block_mask: vec![],
+            empty_sky_mask: vec![],
+            empty_block_mask: vec![0b11],
+            sky_arrays: vec![vec![7u8; 2048], vec![9u8; 2048]],
+            block_arrays: vec![],
+        };
+        let mut w = Writer::new();
+        write_light_update(&mut w, ChunkPos::new(300, -1), &light);
+        let bytes = w.into_vec();
+
+        assert_eq!(bytes[0] as i32, ID_PLAY_LIGHT_UPDATE);
+        let mut r = Reader::new(&bytes[1..]);
+        // ★ 坐标是 VarInt（整块包是 i32），300 要占两个字节
+        assert_eq!(r.varint().unwrap(), 300);
+        assert_eq!(r.varint().unwrap(), -1);
+        assert_eq!(r.bitset().unwrap(), vec![0b11]);
+        assert_eq!(r.bitset().unwrap(), Vec::<i64>::new());
+        assert_eq!(r.bitset().unwrap(), Vec::<i64>::new());
+        assert_eq!(r.bitset().unwrap(), vec![0b11]);
+        assert_eq!(r.varint().unwrap(), 2, "两个天空光数组");
+        assert_eq!(r.varint().unwrap(), 2048);
+        assert_eq!(r.u8().unwrap(), 7);
+        r.skip(2047).unwrap();
+        assert_eq!(r.varint().unwrap(), 2048, "第二个数组也带自己的长度");
+        assert_eq!(r.u8().unwrap(), 9);
+        r.skip(2047).unwrap();
+        assert_eq!(r.varint().unwrap(), 0, "没有方块光数组");
+    }
+
+    #[test]
+    fn light_body_is_shared_with_the_chunk_packet() {
+        // 两个包的「光照部分」必须逐字节一致 —— 抽出来共用的意义就在这里
+        let light = LightData {
+            sky_mask: vec![0b101],
+            block_mask: vec![],
+            empty_sky_mask: vec![0b1],
+            empty_block_mask: vec![0b111],
+            sky_arrays: vec![vec![3u8; 2048]],
+            block_arrays: vec![],
+        };
+        let mut chunk = Writer::new();
+        write_level_chunk_with_light(&mut chunk, ChunkPos::new(0, 0), &[], &[], &light);
+        let mut update = Writer::new();
+        write_light_update(&mut update, ChunkPos::new(0, 0), &light);
+
+        let chunk_bytes = chunk.into_vec();
+        let update_bytes = update.into_vec();
+        // 整块包 = id + i32 x + i32 z + heightmaps(1) + sections(1) + 实体数(1) + 光照体
+        let chunk_light = &chunk_bytes[chunk_bytes.len() - (update_bytes.len() - 3)..];
+        assert_eq!(chunk_light, &update_bytes[3..]);
     }
 
     #[test]
