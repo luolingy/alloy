@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use alloy_core::Uuid;
 use alloy_proto::packets::config as cfg;
 use alloy_proto::packets::login as loginpkt;
+use alloy_proto::packets::play as playpkt;
 use alloy_proto::{ids, Flow, Reader, Stage, Writer};
 
 use crate::conn::Connection;
@@ -137,6 +138,8 @@ pub struct JoinReport {
     pub forgotten_chunks: usize,
     /// 收到 `move_entity*` / `teleport_entity` 的次数。
     pub entity_moves: usize,
+    /// 收到 `system_chat` 的 JSON 组件（用于验证聊天广播）。
+    pub chats: Vec<String>,
     /// 停止原因。
     pub stop_reason: String,
 }
@@ -147,6 +150,8 @@ pub struct ProbeClient {
     log: FrameLog,
     /// 进服后要走到这个位置（用于验证「移动能广播给其他玩家」）。
     walk_to: Option<(f64, f64, f64)>,
+    /// 进服后要发的一句话（用于验证聊天广播）。
+    say: Option<String>,
 }
 
 impl ProbeClient {
@@ -158,12 +163,18 @@ impl ProbeClient {
             conn: Connection::new(stream, addr.to_string()),
             log: FrameLog::new(),
             walk_to: None,
+            say: None,
         })
     }
 
     /// 进服并收到出生位置后，往这个坐标走一步（发 `move_player_pos_rot`）。
     pub fn walk_to(&mut self, pos: (f64, f64, f64)) {
         self.walk_to = Some(pos);
+    }
+
+    /// 进服后发一条聊天。
+    pub fn say(&mut self, message: impl Into<String>) {
+        self.say = Some(message.into());
     }
 
     pub fn frames(&self) -> &[CapturedFrame] {
@@ -360,6 +371,12 @@ impl ProbeClient {
                         ids::ID_PLAY_LEVEL_CHUNK_WITH_LIGHT => {
                             report.chunks += 1;
                         }
+                        ids::ID_PLAY_SYSTEM_CHAT => {
+                            let mut r = Reader::new(&payload[1..]);
+                            if let Ok(json) = r.string(32767) {
+                                report.chats.push(json);
+                            }
+                        }
                         ids::ID_PLAY_FORGET_LEVEL_CHUNK => {
                             report.forgotten_chunks += 1;
                         }
@@ -385,6 +402,16 @@ impl ProbeClient {
                                 w.f32(90.0); // yRot
                                 w.f32(0.0); // xRot
                                 w.u8(0x01); // onGround
+                                self.send(w.as_slice())?;
+                            }
+
+                            if let Some(msg) = self.say.take() {
+                                let mut w = Writer::new();
+                                let now = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_millis() as i64)
+                                    .unwrap_or(0);
+                                playpkt::write_sb_chat(&mut w, &msg, now);
                                 self.send(w.as_slice())?;
                             }
                         }

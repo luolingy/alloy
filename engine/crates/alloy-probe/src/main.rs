@@ -22,6 +22,7 @@ fn main() {
     let mut idle_ms = 3000u64;
     let mut max_ms = 25000u64;
     let mut walk_to: Option<(f64, f64, f64)> = None;
+    let mut say: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -53,6 +54,10 @@ fn main() {
                 }
                 i += 2;
             }
+            ("--say", Some(v)) => {
+                say = Some(v);
+                i += 2;
+            }
             ("--status", _) => {
                 status_only = true;
                 i += 1;
@@ -60,7 +65,7 @@ fn main() {
             ("--help" | "-h", _) => {
                 println!(
                     "用法: alloy-probe [--addr HOST:PORT] [--name NAME] [--status] [--out DIR] \
-                     [--idle-ms N] [--max-duration-ms N] [--walk-to X,Y,Z]"
+                     [--idle-ms N] [--max-duration-ms N] [--walk-to X,Y,Z] [--say TEXT]"
                 );
                 return;
             }
@@ -100,6 +105,9 @@ fn main() {
     if let Some(pos) = walk_to {
         client.walk_to(pos);
     }
+    if let Some(msg) = say {
+        client.say(msg);
+    }
 
     let report = match client.join(&name, Duration::from_millis(idle_ms), Duration::from_millis(max_ms)) {
         Ok(r) => r,
@@ -137,6 +145,12 @@ fn main() {
     }
     if report.entity_moves > 0 {
         println!("[probe] 实体移动同步: {} 次", report.entity_moves);
+    }
+    if !report.chats.is_empty() {
+        println!("[probe] 收到聊天 {} 条:", report.chats.len());
+        for c in &report.chats {
+            println!("          {c}");
+        }
     }
     println!("[probe] 收到帧: {} 个", client.log().len());
     println!("[probe] 结束原因: {}", report.stop_reason);

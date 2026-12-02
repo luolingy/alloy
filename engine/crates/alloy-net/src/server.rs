@@ -444,6 +444,22 @@ fn play_loop(
                             }
                         }
                     }
+                    ids::ID_SB_PLAY_CHAT => {
+                        if let Some(text) = playpkt::read_chat_message(&body) {
+                            let text = text.trim();
+                            if !text.is_empty() {
+                                log.info(format!("[alloy] <{}> {}", me.name, text));
+                                let mut w = Writer::new();
+                                playpkt::write_system_chat(
+                                    &mut w,
+                                    &playpkt::chat_component(&me.name, text),
+                                    false,
+                                );
+                                // 聊天要发给自己，所以用 broadcast 而不是 broadcast_except
+                                registry.broadcast(w.into_vec());
+                            }
+                        }
+                    }
                     ids::ID_SB_PLAY_CLIENT_INFORMATION => {}
                     ids::ID_SB_PLAY_PLAYER_LOADED => {
                         log.info(format!("[alloy] {} 已加载出生区块", me.name));

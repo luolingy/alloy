@@ -484,6 +484,61 @@ pub fn write_rotate_head(w: &mut Writer, entity_id: i32, head_yaw: f32) {
     w.u8(pack_degrees(head_yaw));
 }
 
+/// 构造一条 `serverbound/chat`（测试客户端用）。
+///
+/// 离线模式没有签名密钥，所以签名位写 false、`lastSeenMessages` 写空：
+/// `offset=0` + 定长 20 位位集（4 字节）+ checksum(1 字节)。
+pub fn write_sb_chat(w: &mut Writer, message: &str, timestamp_ms: i64) {
+    w.varint(crate::ids::ID_SB_PLAY_CHAT);
+    w.string(message);
+    w.i64(timestamp_ms); // Instant
+    w.i64(0); // salt
+    w.bool(false); // 无 MessageSignature
+    w.varint(0); // lastSeenMessages.offset
+    w.i32(0); // 定长 20 位位集 → 1 个 int
+    w.u8(0); // checksum
+}
+
+/// 从 `serverbound/chat` 里取出消息正文。
+///
+/// 26.2 的字段序：`message(string 256)` → `timestamp(long)` → `salt(long)`
+/// → `signature(Optional)` → `lastSeenMessages(Update)`。
+/// 我们只要正文，后面全是签名相关的东西（离线模式没有密钥，直接忽略）。
+pub fn read_chat_message(body: &[u8]) -> Option<String> {
+    let mut r = crate::reader::Reader::new(body);
+    let _id = r.varint().ok()?;
+    r.string(256).ok()
+}
+
+/// 把任意字符串转成能塞进 JSON 组件 `text` 字段的形式。
+///
+/// 玩家名和聊天内容都来自网络，不转义就能构造出非法 JSON，
+/// 轻则客户端解析失败，重则能伪造出别的组件字段。
+pub fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// 拼一条 `<名字> 内容` 的聊天组件。
+pub fn chat_component(name: &str, message: &str) -> String {
+    format!(
+        r#"{{"text":"<{}> {}"}}"#,
+        json_escape(name),
+        json_escape(message)
+    )
+}
+
 /// 光照数据（`ClientboundLightUpdatePacketData`）。#[derive(Debug, Clone, Default)]
 pub struct LightData {
     pub sky_mask: Vec<i64>,
@@ -834,5 +889,72 @@ mod tests {
         assert_eq!(r.varint().unwrap(), 300);
         assert_eq!(r.u8().unwrap(), pack_degrees(45.0));
         assert_eq!(r.remaining(), 0);
+    }
+
+    #[test]
+    fn forget_level_chunk_packs_chunk_pos_as_long() {
+        let mut w = Writer::new();
+        write_forget_level_chunk(&mut w, ChunkPos::new(3, -4));
+        let bytes = w.into_vec();
+        assert_eq!(bytes[0] as i32, ID_PLAY_FORGET_LEVEL_CHUNK);
+        let packed = i64::from_be_bytes(bytes[1..9].try_into().unwrap());
+        assert_eq!(packed as i32, 3, "低 32 位是 x");
+        assert_eq!((packed >> 32) as i32, -4, "高 32 位是 z");
+    }
+
+    #[test]
+    fn chunk_batch_packets_have_expected_shape() {
+        let mut w = Writer::new();
+        write_chunk_batch_start(&mut w);
+        assert_eq!(w.as_slice(), &[ID_PLAY_CHUNK_BATCH_START as u8], "start 无字段");
+
+        let mut w = Writer::new();
+        write_chunk_batch_finished(&mut w, 25);
+        assert_eq!(w.as_slice(), &[ID_PLAY_CHUNK_BATCH_FINISHED as u8, 25]);
+    }
+
+    #[test]
+    fn read_chat_message_takes_only_the_text() {
+        // 真实包里正文后面还有 timestamp/salt/signature/lastSeen，解析器不该被它们绊倒
+        let mut w = Writer::new();
+        w.varint(crate::ids::ID_SB_PLAY_CHAT);
+        w.string("hello world");
+        w.i64(1_700_000_000_000); // timestamp
+        w.i64(12345); // salt
+        w.bool(false); // 无签名
+        w.varint(0); // lastSeen offset
+        w.varint(0); // lastSeen bitset 长度
+        assert_eq!(read_chat_message(w.as_slice()).unwrap(), "hello world");
+    }
+
+    #[test]
+    fn json_escape_blocks_component_injection() {
+        // 不转义的话这段能把 text 字段提前闭合，伪造出 hoverEvent
+        let evil = r#"a","hoverEvent":{"action":"show_text","contents":"x"},"b":"#;
+        let out = json_escape(evil);
+        // 判据：转义后不该再出现「裸引号」——每个 " 前面都必须是反斜杠
+        let chars: Vec<char> = out.chars().collect();
+        for (i, c) in chars.iter().enumerate() {
+            if *c == '"' {
+                assert!(
+                    i > 0 && chars[i - 1] == '\\',
+                    "出现裸引号，JSON 会被提前闭合：{out}"
+                );
+            }
+        }
+
+        assert_eq!(json_escape("a\"b"), "a\\\"b");
+        assert_eq!(json_escape("a\\b"), "a\\\\b");
+        assert_eq!(json_escape("a\nb"), "a\\nb");
+        assert_eq!(json_escape("\u{1}"), "\\u0001");
+        assert_eq!(json_escape("合金"), "合金", "非 ASCII 原样保留");
+    }
+
+    #[test]
+    fn chat_component_shape() {
+        assert_eq!(
+            chat_component("Alice", "hi"),
+            r#"{"text":"<Alice> hi"}"#
+        );
     }
 }
