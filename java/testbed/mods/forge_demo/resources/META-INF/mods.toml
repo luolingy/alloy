@@ -1,0 +1,9 @@
+modLoader="javafml"
+loaderVersion="[1,)"
+license="MIT"
+
+[[mods]]
+modId="forge_demo"
+version="1.0.0"
+displayName="Alloy Forge Demo"
+description="演示 Forge 形态的模组：@Mod 入口 + 事件注解 + 方块注册。"

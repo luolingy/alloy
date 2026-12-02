@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+# cdylib 给 JVM 加载；rlib 让 Rust 侧测试也能直接调
+crate-type = ["cdylib", "rlib"]
+
 [dependencies]
 alloy-core.workspace = true
 alloy-world.workspace = true
+jni = "0.21"

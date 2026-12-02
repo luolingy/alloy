@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "demo_fabric",
+  "version": "1.0.0",
+  "name": "Alloy Fabric Demo",
+  "environment": "server",
+  "entrypoints": {
+    "main": [
+      "com.example.fabric.DemoFabric"
+    ]
+  },
+  "depends": {
+    "minecraft": "26.2"
+  }
+}
