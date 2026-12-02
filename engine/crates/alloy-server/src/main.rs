@@ -79,8 +79,7 @@ impl WorldProvider for AlloyServer {
         alloy_world::config_packets()
     }
 
-    fn play_intro(&self, player_id: i32, _name: &str, _uuid: Uuid) -> Vec<Vec<u8>> {
-        let mut out = Vec::new();
+    fn play_intro(&self, player_id: i32, _name: &str, _uuid: Uuid) -> Vec<Vec<u8>> {        let mut out = Vec::new();
         let (sx, sy, sz) = self.world.spawn_position();
         let center = ChunkPos::new((sx as i32) >> 4, (sz as i32) >> 4);
         let radius = self.config.view_distance;
@@ -136,10 +135,23 @@ impl WorldProvider for AlloyServer {
         playpkt::write_set_time(&mut w, 6000);
         out.push(w.into_vec());
 
-        // 4) 区块（由近到远）
-        for chunk in self.chunks_around(center, radius) {
-            out.push(chunk_packet(&chunk));
+        // 4) 区块（由近到远，按原版的三段式批次下发）
+        //
+        // 原版 `PlayerChunkSender.sendNextChunks`：chunk_batch_start → N 个 chunk
+        // → chunk_batch_finished(N)。客户端靠 finished 里的数量回算每 tick 想要多少块，
+        // 少了这两个包它会一直以为区块没下发完。
+        let chunks = self.chunks_around(center, radius);
+        let mut w = Writer::new();
+        playpkt::write_chunk_batch_start(&mut w);
+        out.push(w.into_vec());
+
+        for chunk in &chunks {
+            out.push(chunk_packet(chunk));
         }
+
+        let mut w = Writer::new();
+        playpkt::write_chunk_batch_finished(&mut w, chunks.len() as i32);
+        out.push(w.into_vec());
 
         // 5) 绝对传送
         let mut w = Writer::new();
@@ -156,6 +168,10 @@ impl WorldProvider for AlloyServer {
         out.push(w.into_vec());
 
         out
+    }
+
+    fn chunk_packet(&self, pos: ChunkPos) -> Option<Vec<u8>> {
+        Some(chunk_packet(&self.world.generate_chunk(pos)))
     }
 
     fn on_player_join(&self, name: &str, _uuid: Uuid) -> Vec<Vec<u8>> {
@@ -252,6 +268,34 @@ mod tests {
 
     fn server() -> AlloyServer {
         AlloyServer::new(ServerConfig::default())
+    }
+
+    #[test]
+    fn chunks_are_wrapped_in_a_batch() {
+        let mut config = ServerConfig::default();
+        config.view_distance = 2;
+        let s = AlloyServer::new(config);
+        let packets = s.play_intro(1, "tester", Uuid::offline_player("tester"));
+
+        let start = packets
+            .iter()
+            .position(|p| p[0] as i32 == alloy_proto::ids::ID_PLAY_CHUNK_BATCH_START)
+            .expect("必须有 chunk_batch_start");
+        let finished = packets
+            .iter()
+            .position(|p| p[0] as i32 == alloy_proto::ids::ID_PLAY_CHUNK_BATCH_FINISHED)
+            .expect("必须有 chunk_batch_finished");
+
+        assert!(start < finished, "批次开始必须在结束之前");
+        let chunks = packets[start..finished]
+            .iter()
+            .filter(|p| p[0] as i32 == alloy_proto::ids::ID_PLAY_LEVEL_CHUNK_WITH_LIGHT)
+            .count();
+        assert_eq!(chunks, 25, "25 个区块都在批次里");
+
+        // finished 里带的数量必须和实际发出去的一致
+        let mut r = Reader::new(&packets[finished][1..]);
+        assert_eq!(r.varint().unwrap(), 25);
     }
 
     #[test]

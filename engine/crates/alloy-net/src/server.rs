@@ -8,7 +8,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use alloy_core::Uuid;
+use alloy_core::{ChunkPos, Uuid};
 use alloy_proto::packets::config as cfg;
 use alloy_proto::packets::play::{self as playpkt, SpawnInfo};
 use alloy_proto::packets::{login as loginpkt, status};
@@ -37,6 +37,13 @@ pub trait WorldProvider: Send + Sync + 'static {
     fn config_packets(&self) -> Vec<Vec<u8>>;
     /// 进入 play 后的首批包（含 login / chunk / position 等）。
     fn play_intro(&self, player_id: i32, name: &str, uuid: Uuid) -> Vec<Vec<u8>>;
+    /// 单独生成一个区块的 `level_chunk_with_light` 包（玩家走动时流式补发）。
+    ///
+    /// 返回 `None` 表示这个提供者不支持流式下发（默认实现），
+    /// 那样玩家走出初始视距后就看不到新地形了。
+    fn chunk_packet(&self, _pos: alloy_core::ChunkPos) -> Option<Vec<u8>> {
+        None
+    }
     /// 玩家进服事件（模组监听用），返回要额外发送的包。
     fn on_player_join(&self, _name: &str, _uuid: Uuid) -> Vec<Vec<u8>> {
         Vec::new()
@@ -333,13 +340,19 @@ fn run_play(
 
     let mut last_keep_alive = Instant::now();
     let mut keep_alive_id: i64 = 1;
+    let mut stream = ChunkStream::new(
+        ChunkPos::new((spawn_x as i32) >> 4, (spawn_z as i32) >> 4),
+        provider.view_distance(),
+    );
 
     // 无论怎么退出，都要从在线表里摘掉并通知别人
     let result = play_loop(
         conn,
+        provider,
         registry,
         &me,
         inbox,
+        &mut stream,
         &mut last_keep_alive,
         &mut keep_alive_id,
         log,
@@ -372,11 +385,14 @@ fn announce_leave(registry: &Arc<PlayerRegistry>, me: &PeerInfo, log: LogLevel) 
 }
 
 /// play 阶段主循环：读客户端包 + 排空自己的收件箱。
+#[allow(clippy::too_many_arguments)]
 fn play_loop(
     conn: &mut Connection<TcpStream>,
+    provider: &Arc<dyn WorldProvider>,
     registry: &Arc<PlayerRegistry>,
     me: &PeerInfo,
     inbox: std::sync::mpsc::Receiver<Vec<u8>>,
+    chunks: &mut ChunkStream,
     last_keep_alive: &mut Instant,
     keep_alive_id: &mut i64,
     log: LogLevel,
@@ -418,6 +434,14 @@ fn play_loop(
                     | ids::ID_SB_PLAY_MOVE_PLAYER_STATUS_ONLY => {
                         if let Some(mv) = parse_move(id, &body) {
                             sync_movement(registry, me, mv);
+                            // 跨区块边界就补发新地形
+                            if let Some(pos) = mv.pos {
+                                let center =
+                                    ChunkPos::new((pos.0.floor() as i32) >> 4, (pos.2.floor() as i32) >> 4);
+                                for p in chunks.update(provider, center) {
+                                    conn.write_packet(&p).map_err(|e| describe_error(&e))?;
+                                }
+                            }
                         }
                     }
                     ids::ID_SB_PLAY_CLIENT_INFORMATION => {}
@@ -547,6 +571,93 @@ fn sync_movement(registry: &Arc<PlayerRegistry>, me: &PeerInfo, mv: Movement) {
 
     registry.broadcast_except(me.entity_id, packet);
     registry.update_movement(me.entity_id, new_pos, yaw, pitch, mv.on_ground);
+}
+
+/// 区块流式下发状态：记住「已经发给这个玩家哪些区块」。
+///
+/// 玩家每跨一个区块边界就重算一次「新的视距方块 − 已发送」，只补差集；
+/// 移出视距的区块发 `forget_level_chunk`，否则客户端内存会一直涨。
+struct ChunkStream {
+    center: ChunkPos,
+    sent: std::collections::HashSet<ChunkPos>,
+    radius: i32,
+}
+
+impl ChunkStream {
+    /// 按 `play_intro` 实际发出的范围初始化（出生点周围 (2r+1)² 全发过）。
+    fn new(center: ChunkPos, radius: i32) -> Self {
+        let mut sent = std::collections::HashSet::new();
+        for dx in -radius..=radius {
+            for dz in -radius..=radius {
+                sent.insert(ChunkPos::new(center.x + dx, center.z + dz));
+            }
+        }
+        ChunkStream {
+            center,
+            sent,
+            radius,
+        }
+    }
+
+    /// 玩家中心变到 `new_center`，返回这一跳要发出去的包（可能为空）。
+    fn update(&mut self, provider: &Arc<dyn WorldProvider>, new_center: ChunkPos) -> Vec<Vec<u8>> {
+        if new_center == self.center {
+            return Vec::new();
+        }
+        self.center = new_center;
+
+        let mut wanted = std::collections::HashSet::new();
+        for dx in -self.radius..=self.radius {
+            for dz in -self.radius..=self.radius {
+                wanted.insert(ChunkPos::new(new_center.x + dx, new_center.z + dz));
+            }
+        }
+
+        let mut out = Vec::new();
+
+        // 1) 缓存中心跟着走（客户端据此判断哪些区块「该在」
+        let mut w = Writer::new();
+        playpkt::write_set_chunk_cache_center(&mut w, new_center.x, new_center.z);
+        out.push(w.into_vec());
+
+        // 2) 移出视距的：通知客户端丢弃
+        for pos in self.sent.difference(&wanted) {
+            let mut w = Writer::new();
+            playpkt::write_forget_level_chunk(&mut w, *pos);
+            out.push(w.into_vec());
+        }
+
+        // 3) 新进视距的：按距中心由近到远补发，近的先到，玩家不会掉进虚空
+        let mut missing: Vec<ChunkPos> = wanted.difference(&self.sent).copied().collect();
+        missing.sort_by_key(|p| p.distance(new_center));
+
+        let mut batch = Vec::with_capacity(missing.len());
+        let mut actually_sent = Vec::with_capacity(missing.len());
+        for pos in &missing {
+            if let Some(pkt) = provider.chunk_packet(*pos) {
+                batch.push(pkt);
+                actually_sent.push(*pos);
+            }
+        }
+        if !batch.is_empty() {
+            let mut w = Writer::new();
+            playpkt::write_chunk_batch_start(&mut w);
+            out.push(w.into_vec());
+            out.extend(batch);
+            let mut w = Writer::new();
+            playpkt::write_chunk_batch_finished(&mut w, actually_sent.len() as i32);
+            out.push(w.into_vec());
+        }
+
+        // 只有真正发出去的才算「已发送」，否则生成失败的区块会被永久跳过
+        self.sent = wanted;
+        for pos in missing {
+            if !actually_sent.contains(&pos) {
+                self.sent.remove(&pos);
+            }
+        }
+        out
+    }
 }
 
 fn info_entry(p: &PeerInfo) -> playpkt::PlayerInfoEntry {
@@ -707,5 +818,122 @@ mod tests {
     #[test]
     fn parse_move_rejects_unknown_id() {
         assert!(parse_move(0x7FFF, &[0x00]).is_none());
+    }
+
+    // ---------- 区块流式下发 ----------
+
+    struct FakeWorld;
+
+    impl WorldProvider for FakeWorld {
+        fn motd(&self) -> String {
+            "fake".into()
+        }
+        fn max_players(&self) -> i32 {
+            1
+        }
+        fn view_distance(&self) -> i32 {
+            1
+        }
+        fn spawn_info(&self) -> SpawnInfo {
+            SpawnInfo::default()
+        }
+        fn spawn_position(&self) -> (f64, f64, f64) {
+            (0.0, 64.0, 0.0)
+        }
+        fn config_packets(&self) -> Vec<Vec<u8>> {
+            Vec::new()
+        }
+        fn play_intro(&self, _: i32, _: &str, _: Uuid) -> Vec<Vec<u8>> {
+            Vec::new()
+        }
+        fn chunk_packet(&self, pos: ChunkPos) -> Option<Vec<u8>> {
+            let mut w = Writer::new();
+            w.varint(ids::ID_PLAY_LEVEL_CHUNK_WITH_LIGHT);
+            w.i32(pos.x);
+            w.i32(pos.z);
+            Some(w.into_vec())
+        }
+    }
+
+    #[test]
+    fn chunk_stream_initial_covers_square() {
+        let s = ChunkStream::new(ChunkPos::new(0, 0), 1);
+        assert_eq!(s.sent.len(), 9, "视距 1 → 3×3");
+    }
+
+    #[test]
+    fn chunk_stream_no_packets_when_center_unchanged() {
+        let world: Arc<dyn WorldProvider> = Arc::new(FakeWorld);
+        let mut s = ChunkStream::new(ChunkPos::new(0, 0), 1);
+        assert!(s.update(&world, ChunkPos::new(0, 0)).is_empty());
+    }
+
+    #[test]
+    fn chunk_stream_sends_only_the_difference() {
+        let world: Arc<dyn WorldProvider> = Arc::new(FakeWorld);
+        let mut s = ChunkStream::new(ChunkPos::new(0, 0), 1);
+        let packets = s.update(&world, ChunkPos::new(1, 0));
+
+        let forgets = packets
+            .iter()
+            .filter(|p| p[0] as i32 == ids::ID_PLAY_FORGET_LEVEL_CHUNK)
+            .count();
+        let chunks = packets
+            .iter()
+            .filter(|p| p[0] as i32 == ids::ID_PLAY_LEVEL_CHUNK_WITH_LIGHT)
+            .count();
+        assert_eq!(forgets, 3, "x=-1 那一列移出视距");
+        assert_eq!(chunks, 3, "x=2 那一列新进视距");
+        assert_eq!(s.sent.len(), 9, "视距范围大小不变");
+
+        // 顺序：先 cache_center，再 forget，再批次
+        assert_eq!(packets[0][0] as i32, ids::ID_PLAY_SET_CHUNK_CACHE_CENTER);
+        let start = packets
+            .iter()
+            .position(|p| p[0] as i32 == ids::ID_PLAY_CHUNK_BATCH_START)
+            .unwrap();
+        let finished = packets
+            .iter()
+            .position(|p| p[0] as i32 == ids::ID_PLAY_CHUNK_BATCH_FINISHED)
+            .unwrap();
+        assert!(start < finished);
+        let mut r = alloy_proto::Reader::new(&packets[finished][1..]);
+        assert_eq!(r.varint().unwrap(), 3, "批次里报的数量要和实际发的一致");
+    }
+
+    #[test]
+    fn chunk_stream_skips_unavailable_chunks() {
+        struct NoChunks;
+        impl WorldProvider for NoChunks {
+            fn motd(&self) -> String {
+                "none".into()
+            }
+            fn max_players(&self) -> i32 {
+                1
+            }
+            fn view_distance(&self) -> i32 {
+                1
+            }
+            fn spawn_info(&self) -> SpawnInfo {
+                SpawnInfo::default()
+            }
+            fn spawn_position(&self) -> (f64, f64, f64) {
+                (0.0, 64.0, 0.0)
+            }
+            fn config_packets(&self) -> Vec<Vec<u8>> {
+                Vec::new()
+            }
+            fn play_intro(&self, _: i32, _: &str, _: Uuid) -> Vec<Vec<u8>> {
+                Vec::new()
+            }
+        }
+        let world: Arc<dyn WorldProvider> = Arc::new(NoChunks);
+        let mut s = ChunkStream::new(ChunkPos::new(0, 0), 1);
+        let packets = s.update(&world, ChunkPos::new(1, 0));
+        assert!(
+            packets.iter().all(|p| p[0] as i32 != ids::ID_PLAY_CHUNK_BATCH_START),
+            "一个区块都发不出去时不该发空批次"
+        );
+        assert_eq!(s.sent.len(), 6, "没发出去的区块不能被记成已发送");
     }
 }

@@ -136,6 +136,16 @@ pub extern "system" fn Java_dev_alloy_compat_NativeBridge_nativeBackend(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Mutex, MutexGuard, OnceLock};
+
+    /// 这些测试共用一张全局模组方块表，而 `cargo test` 默认并行跑。
+    /// 不串行化就会出现「A 刚 reset、B 就注册了两个」这类互相踩踏的假失败。
+    fn lock() -> MutexGuard<'static, ()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
 
     #[test]
     fn base_is_official_state_count() {
@@ -144,6 +154,7 @@ mod tests {
 
     #[test]
     fn register_assigns_sequential_ids_from_base() {
+        let _g = lock();
         reset();
         let a = register_block("demo", "ruby_block");
         let b = register_block("demo", "sapphire_block");
@@ -154,6 +165,7 @@ mod tests {
 
     #[test]
     fn register_is_idempotent() {
+        let _g = lock();
         reset();
         let a = register_block("demo", "ruby_block");
         let b = register_block("demo", "ruby_block");
@@ -163,6 +175,7 @@ mod tests {
 
     #[test]
     fn lookup_returns_full_name() {
+        let _g = lock();
         reset();
         let id = register_block("forge_demo", "ruby_block");
         assert_eq!(lookup_block(id).as_deref(), Some("forge_demo:ruby_block"));
@@ -171,6 +184,7 @@ mod tests {
 
     #[test]
     fn reset_restores_base() {
+        let _g = lock();
         reset();
         register_block("a", "b");
         reset();

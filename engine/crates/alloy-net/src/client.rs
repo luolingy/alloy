@@ -133,6 +133,8 @@ pub struct JoinReport {
     pub removed_entities: Vec<i32>,
     /// 收到 `player_info_remove` 的 UUID。
     pub tab_removed: Vec<Uuid>,
+    /// 收到 `forget_level_chunk` 的数量（流式下发把移出视距的区块丢掉）。
+    pub forgotten_chunks: usize,
     /// 收到 `move_entity*` / `teleport_entity` 的次数。
     pub entity_moves: usize,
     /// 停止原因。
@@ -357,6 +359,9 @@ impl ProbeClient {
                         }
                         ids::ID_PLAY_LEVEL_CHUNK_WITH_LIGHT => {
                             report.chunks += 1;
+                        }
+                        ids::ID_PLAY_FORGET_LEVEL_CHUNK => {
+                            report.forgotten_chunks += 1;
                         }
                         ids::ID_PLAY_PLAYER_POSITION => {
                             let mut r = Reader::new(&payload[1..]);

@@ -7,7 +7,8 @@
 use alloy_core::{BlockPos, ChunkPos, Uuid};
 
 use crate::ids::{
-    ID_PLAY_ADD_ENTITY, ID_PLAY_DISCONNECT, ID_PLAY_GAME_EVENT, ID_PLAY_KEEP_ALIVE,
+    ID_PLAY_ADD_ENTITY, ID_PLAY_CHUNK_BATCH_FINISHED, ID_PLAY_CHUNK_BATCH_START,
+    ID_PLAY_DISCONNECT, ID_PLAY_FORGET_LEVEL_CHUNK, ID_PLAY_GAME_EVENT, ID_PLAY_KEEP_ALIVE,
     ID_PLAY_LEVEL_CHUNK_WITH_LIGHT, ID_PLAY_LOGIN, ID_PLAY_MOVE_ENTITY_POS,
     ID_PLAY_MOVE_ENTITY_POS_ROT, ID_PLAY_MOVE_ENTITY_ROT, ID_PLAY_PLAYER_ABILITIES,
     ID_PLAY_PLAYER_INFO_REMOVE, ID_PLAY_PLAYER_INFO_UPDATE, ID_PLAY_PLAYER_POSITION,
@@ -264,6 +265,30 @@ pub fn write_set_time(w: &mut Writer, game_time: i64) {
     w.varint(ID_PLAY_SET_TIME);
     w.i64(game_time);
     w.varint(0); // clockUpdates 空表
+}
+
+/// `clientbound/forget_level_chunk`（0x24）：让客户端丢掉一个区块。
+///
+/// 线格式是一个 long：`(x & 0xFFFFFFFF) | ((z & 0xFFFFFFFF) << 32)`
+/// （官方 `ChunkPos.pack(int,int)`）。
+pub fn write_forget_level_chunk(w: &mut Writer, pos: ChunkPos) {
+    w.varint(ID_PLAY_FORGET_LEVEL_CHUNK);
+    w.i64(pos.to_long());
+}
+
+/// `clientbound/chunk_batch_start`（0x0B）：一个区块批次的开始，无字段。
+///
+/// ★ 原版 `PlayerChunkSender.sendNextChunks` 是「start → 若干 chunk → finished(数量)」
+/// 三段式。客户端靠 finished 里的数量回算「每 tick 想要多少个区块」，
+/// 缺了这两个包，客户端不会认为区块下发结束。
+pub fn write_chunk_batch_start(w: &mut Writer) {
+    w.varint(ID_PLAY_CHUNK_BATCH_START);
+}
+
+/// `clientbound/chunk_batch_finished`（0x0A）：批次结束，带本批区块数。
+pub fn write_chunk_batch_finished(w: &mut Writer, batch_size: i32) {
+    w.varint(ID_PLAY_CHUNK_BATCH_FINISHED);
+    w.varint(batch_size);
 }
 
 // ==================== 多玩家同步 ====================

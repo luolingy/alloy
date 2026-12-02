@@ -124,6 +124,9 @@ fn main() {
         println!("[probe] 出生位置: ({x:.2}, {y:.2}, {z:.2})");
     }
     println!("[probe] 收到区块: {} 个", report.chunks);
+    if report.forgotten_chunks > 0 {
+        println!("[probe] 丢弃区块: {} 个（移出视距）", report.forgotten_chunks);
+    }
     println!("[probe] tab 列表: {:?}", report.tab);
     println!("[probe] 生成实体: {:?}", report.entities);
     if !report.removed_entities.is_empty() {
