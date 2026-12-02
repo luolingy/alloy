@@ -5,7 +5,7 @@
 //!
 //! 所有方块 id 都从 [`crate::generated_blocks`] 查，绝不手写常量。
 
-use alloy_core::{ChunkPos, MIN_SECTION_Y, SECTION_HEIGHT};
+use alloy_core::{ChunkPos, MAX_Y, MIN_SECTION_Y, MIN_Y, SECTION_HEIGHT};
 use alloy_proto::packets::play::LightData;
 
 use crate::chunk::{encode_heightmaps, encode_sections, Section, SECTION_COUNT_USIZE};
@@ -75,6 +75,17 @@ impl FlatWorld {
 
     /// 生成一个区块。
     pub fn generate_chunk(&self, pos: ChunkPos) -> GeneratedChunk {
+        self.generate_chunk_with(pos, |x, y, z| self.block_at(x, y, z))
+    }
+
+    /// 用外部提供的取方块函数生成区块。
+    ///
+    /// [`crate::WorldStore`] 靠这个把「玩家改过的方块」叠在生成结果上，
+    /// 而不用复制一份生成逻辑。
+    pub fn generate_chunk_with<F>(&self, pos: ChunkPos, block_at: F) -> GeneratedChunk
+    where
+        F: Fn(i32, i32, i32) -> u32,
+    {
         let origin_x = pos.x * 16;
         let origin_z = pos.z * 16;
 
@@ -94,7 +105,7 @@ impl FlatWorld {
                 let world_y = base_y + local_y as i32;
                 for local_z in 0..16usize {
                     for local_x in 0..16usize {
-                        let state = self.block_at(origin_x + local_x as i32, world_y, origin_z + local_z as i32);
+                        let state = block_at(origin_x + local_x as i32, world_y, origin_z + local_z as i32);
                         if state != 0 {
                             blocks[(local_y * 16 + local_z) * 16 + local_x] = state;
                         }
@@ -104,18 +115,25 @@ impl FlatWorld {
             sections.push(Section::Paletted(blocks));
         }
 
-        // heightmap：超平坦世界里每个列的最高点都一样
-        let mut heights = [self.surface_y; 256];
+        // heightmap：每列最高的非空气方块（改过方块之后不能再用 surface_y 一刀切）
+        let mut heights = [self.bedrock_y - 1; 256];
+        for local_z in 0..16usize {
+            for local_x in 0..16usize {
+                let wx = origin_x + local_x as i32;
+                let wz = origin_z + local_z as i32;
+                for y in (MIN_Y..=MAX_Y).rev() {
+                    if block_at(wx, y, wz) != 0 {
+                        heights[local_z * 16 + local_x] = y;
+                        break;
+                    }
+                }
+            }
+        }
 
         // 光照
         let light = compute_sky_light(|x, y, z| {
-            self.opacity_at(origin_x + x as i32, y, origin_z + z as i32)
+            opacity_of_state(block_at(origin_x + x as i32, y, origin_z + z as i32))
         });
-
-        // 如果整块都是空气，heightmap 要写 min_y - 1
-        if sections.iter().all(|s| s.is_air()) {
-            heights = [self.bedrock_y - 1; 256];
-        }
 
         GeneratedChunk {
             pos,

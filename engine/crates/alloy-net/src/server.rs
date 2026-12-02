@@ -44,6 +44,12 @@ pub trait WorldProvider: Send + Sync + 'static {
     fn chunk_packet(&self, _pos: alloy_core::ChunkPos) -> Option<Vec<u8>> {
         None
     }
+    /// 玩家挖掉一个方块，返回要广播的 `block_update` 包。
+    ///
+    /// 返回 `None` 表示这个世界不可修改（默认实现），服务端会忽略这次挖掘。
+    fn break_block(&self, _pos: alloy_core::BlockPos) -> Option<Vec<u8>> {
+        None
+    }
     /// 玩家进服事件（模组监听用），返回要额外发送的包。
     fn on_player_join(&self, _name: &str, _uuid: Uuid) -> Vec<Vec<u8>> {
         Vec::new()
@@ -457,6 +463,27 @@ fn play_loop(
                                 );
                                 // 聊天要发给自己，所以用 broadcast 而不是 broadcast_except
                                 registry.broadcast(w.into_vec());
+                            }
+                        }
+                    }
+                    ids::ID_SB_PLAY_PLAYER_ACTION => {
+                        if let Some((action, pos)) = playpkt::read_player_action(&body) {
+                            if action == playpkt::ACTION_START_DESTROY_BLOCK {
+                                match provider.break_block(pos) {
+                                    Some(pkt) => {
+                                        log.info(format!(
+                                            "[alloy] {} 挖掉 ({}, {}, {})",
+                                            me.name, pos.x, pos.y, pos.z
+                                        ));
+                                        // 挖掘者自己也要收（客户端在创造模式下是本地预测的，
+                                        // 但别的玩家必须靠这个包才能看到变化）
+                                        registry.broadcast(pkt);
+                                    }
+                                    None => log.info(format!(
+                                        "[alloy] {} 试图挖掘 ({}, {}, {}) 但世界不可修改",
+                                        me.name, pos.x, pos.y, pos.z
+                                    )),
+                                }
                             }
                         }
                     }

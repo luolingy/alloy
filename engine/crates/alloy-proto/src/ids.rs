@@ -41,6 +41,7 @@ pub const ID_SB_CFG_SELECT_KNOWN_PACKS: i32 = 0x07;
 
 // ---- play / clientbound ----
 pub const ID_PLAY_ADD_ENTITY: i32 = 0x00;
+pub const ID_PLAY_BLOCK_UPDATE: i32 = 0x07;
 pub const ID_PLAY_CHUNK_BATCH_FINISHED: i32 = 0x0A;
 pub const ID_PLAY_CHUNK_BATCH_START: i32 = 0x0B;
 pub const ID_PLAY_FORGET_LEVEL_CHUNK: i32 = 0x24;
@@ -77,6 +78,7 @@ pub const ID_SB_PLAY_MOVE_PLAYER_POS: i32 = 0x1E;
 pub const ID_SB_PLAY_MOVE_PLAYER_POS_ROT: i32 = 0x1F;
 pub const ID_SB_PLAY_MOVE_PLAYER_ROT: i32 = 0x20;
 pub const ID_SB_PLAY_MOVE_PLAYER_STATUS_ONLY: i32 = 0x21;
+pub const ID_SB_PLAY_PLAYER_ACTION: i32 = 0x29;
 pub const ID_SB_PLAY_PLAYER_LOADED: i32 = 0x2C;
 pub const ID_SB_PLAY_PONG: i32 = 0x2D;
 pub const ID_SB_PLAY_SWING: i32 = 0x3F;

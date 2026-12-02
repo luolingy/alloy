@@ -12,7 +12,7 @@ use alloy_core::{BlockPos, ChunkPos, Uuid};
 use alloy_net::{run_server, LogLevel, WorldProvider};
 use alloy_proto::packets::play::{self as playpkt, GameEvent, SpawnInfo};
 use alloy_proto::Writer;
-use alloy_world::{FlatWorld, GeneratedChunk};
+use alloy_world::{GeneratedChunk, WorldStore};
 
 /// 命令行配置。
 #[derive(Debug, Clone)]
@@ -36,10 +36,10 @@ impl Default for ServerConfig {
     }
 }
 
-/// 把 [`FlatWorld`] 接到网络层上。
+/// 把 [`WorldStore`] 接到网络层上。
 pub struct AlloyServer {
     pub config: ServerConfig,
-    pub world: FlatWorld,
+    pub world: WorldStore,
     /// 已编码好的区块包缓存（`ChunkPos → 包体`）。
     ///
     /// 生成 + 编码一个区块约 1.5 ms，一个玩家进服要 25～81 个区块；
@@ -69,7 +69,7 @@ impl WorldProvider for AlloyServer {
         SpawnInfo {
             dimension_type: 0, // minecraft:dimension_type 注册表里 overworld = 0（抓包实测）
             dimension: "minecraft:overworld".into(),
-            seed: self.world.seed,
+            seed: self.world.seed(),
             game_type: 1, // 创造模式，方便查看世界
             previous_game_type: -1,
             is_debug: false,
@@ -78,7 +78,7 @@ impl WorldProvider for AlloyServer {
             portal_cooldown: 0,
             // 超平坦世界的「海平面」跟着地表走：官方默认超平坦把层铺在 y=-64..-61，
             // 这里写 63 会让客户端雾效/天空色按海平面 63 算，和实际地形对不上。
-            sea_level: self.world.surface_y,
+            sea_level: self.world.surface_y(),
         }
     }
 
@@ -128,7 +128,7 @@ impl WorldProvider for AlloyServer {
         playpkt::write_set_default_spawn_position(
             &mut w,
             "minecraft:overworld",
-            BlockPos::new(0, self.world.surface_y + 1, 0),
+            BlockPos::new(0, self.world.surface_y() + 1, 0),
             0.0,
             0.0,
         );
@@ -185,6 +185,18 @@ impl WorldProvider for AlloyServer {
         Some(self.cached_chunk(pos))
     }
 
+    fn break_block(&self, pos: BlockPos) -> Option<Vec<u8>> {
+        if !self.world.break_block(pos) {
+            return None; // 本来就是空气，或者坐标越界
+        }
+        // ★ 改动过的区块必须让缓存失效，否则玩家重进还会看到旧地形
+        self.invalidate_chunk(pos.chunk());
+
+        let mut w = Writer::new();
+        playpkt::write_block_update(&mut w, pos, 0); // 0 = 空气
+        Some(w.into_vec())
+    }
+
     fn on_player_join(&self, name: &str, _uuid: Uuid) -> Vec<Vec<u8>> {
         let mut w = Writer::new();
         playpkt::write_system_chat(
@@ -198,7 +210,7 @@ impl WorldProvider for AlloyServer {
 
 impl AlloyServer {
     pub fn new(config: ServerConfig) -> Self {
-        let world = FlatWorld::new(config.seed);
+        let world = WorldStore::new(config.seed);
         AlloyServer {
             config,
             world,
@@ -223,6 +235,11 @@ impl AlloyServer {
     /// 缓存里的区块数（测试用）。
     pub fn cached_chunk_count(&self) -> usize {
         self.chunks.lock().unwrap().len()
+    }
+
+    /// 丢掉某个区块的缓存（方块被改动时必须调）。
+    fn invalidate_chunk(&self, pos: ChunkPos) {
+        self.chunks.lock().unwrap().remove(&pos);
     }
 
     /// 中心区块周围 (2r+1)² 个区块，按距中心由近到远排序。
@@ -330,6 +347,39 @@ mod tests {
         // finished 里带的数量必须和实际发出去的一致
         let mut r = Reader::new(&packets[finished][1..]);
         assert_eq!(r.varint().unwrap(), 25);
+    }
+
+    #[test]
+    fn break_block_emits_update_and_drops_cache() {
+        let s = server();
+        let surface = s.world.surface_y();
+        let pos = BlockPos::new(1, surface, 1);
+
+        // 先让这个区块进缓存
+        let before = s.cached_chunk(pos.chunk());
+        assert_eq!(s.cached_chunk_count(), 1);
+
+        let packet = s.break_block(pos).expect("地表方块应该能挖掉");
+        assert_eq!(packet[0] as i32, alloy_proto::ids::ID_PLAY_BLOCK_UPDATE);
+        let mut r = Reader::new(&packet[1..]);
+        assert_eq!(r.block_pos().unwrap(), pos);
+        assert_eq!(r.varint().unwrap(), 0, "挖掉之后是空气");
+
+        assert_eq!(s.cached_chunk_count(), 0, "改动必须让区块缓存失效");
+        let after = s.cached_chunk(pos.chunk());
+        assert_ne!(before, after, "重新生成的区块应该不一样了");
+
+        // 挖空气不再产生包
+        assert!(s.break_block(pos).is_none());
+        // 越界坐标也不产生包
+        assert!(s.break_block(BlockPos::new(0, 10_000, 0)).is_none());
+    }
+
+    #[test]
+    fn break_block_rejects_out_of_world_y() {
+        let s = server();
+        assert!(s.break_block(BlockPos::new(0, alloy_core::MAX_Y + 5, 0)).is_none());
+        assert_eq!(s.world.edit_count(), 0);
     }
 
     #[test]

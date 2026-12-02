@@ -4,11 +4,13 @@ pub mod chunk;
 pub mod generated_blocks;
 pub mod generated_config_frames;
 pub mod light;
+pub mod store;
 pub mod world;
 
 pub use chunk::{Section, SECTION_VOLUME};
 pub use generated_blocks::{block_of_state, first_state, BlockDef, BLOCKS, STATE_COUNT};
 pub use light::{compute_sky_light, SkyLight, LIGHT_LAYERS};
+pub use store::WorldStore;
 pub use world::{FlatWorld, GeneratedChunk};
 
 use alloy_proto::packets::config;

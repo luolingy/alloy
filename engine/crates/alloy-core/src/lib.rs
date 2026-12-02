@@ -6,7 +6,10 @@ pub mod md5;
 pub mod pos;
 pub mod uuid;
 
-pub use pos::{BlockPos, ChunkPos, SectionPos, Direction, SECTION_HEIGHT, MIN_SECTION_Y, SECTION_COUNT};
+pub use pos::{
+    BlockPos, ChunkPos, Direction, SectionPos, MAX_Y, MIN_SECTION_Y, MIN_Y, SECTION_COUNT,
+    SECTION_HEIGHT,
+};
 pub use uuid::Uuid;
 
 /// 方块状态（block state）的全局 ID。

@@ -23,6 +23,7 @@ fn main() {
     let mut max_ms = 25000u64;
     let mut walk_to: Option<(f64, f64, f64)> = None;
     let mut say: Option<String> = None;
+    let mut break_at: Option<(i32, i32, i32)> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -58,6 +59,13 @@ fn main() {
                 say = Some(v);
                 i += 2;
             }
+            ("--break", Some(v)) => {
+                let parts: Vec<i32> = v.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+                if parts.len() == 3 {
+                    break_at = Some((parts[0], parts[1], parts[2]));
+                }
+                i += 2;
+            }
             ("--status", _) => {
                 status_only = true;
                 i += 1;
@@ -65,7 +73,8 @@ fn main() {
             ("--help" | "-h", _) => {
                 println!(
                     "用法: alloy-probe [--addr HOST:PORT] [--name NAME] [--status] [--out DIR] \
-                     [--idle-ms N] [--max-duration-ms N] [--walk-to X,Y,Z] [--say TEXT]"
+                     [--idle-ms N] [--max-duration-ms N] [--walk-to X,Y,Z] [--say TEXT] \
+                     [--break X,Y,Z]"
                 );
                 return;
             }
@@ -107,6 +116,9 @@ fn main() {
     }
     if let Some(msg) = say {
         client.say(msg);
+    }
+    if let Some((x, y, z)) = break_at {
+        client.break_block(alloy_core::BlockPos::new(x, y, z));
     }
 
     let report = match client.join(&name, Duration::from_millis(idle_ms), Duration::from_millis(max_ms)) {
@@ -150,6 +162,12 @@ fn main() {
         println!("[probe] 收到聊天 {} 条:", report.chats.len());
         for c in &report.chats {
             println!("          {c}");
+        }
+    }
+    if !report.block_updates.is_empty() {
+        println!("[probe] 方块更新 {} 条:", report.block_updates.len());
+        for ((x, y, z), state) in &report.block_updates {
+            println!("          ({x}, {y}, {z}) → 状态 {state}");
         }
     }
     println!("[probe] 收到帧: {} 个", client.log().len());

@@ -7,14 +7,15 @@
 use alloy_core::{BlockPos, ChunkPos, Uuid};
 
 use crate::ids::{
-    ID_PLAY_ADD_ENTITY, ID_PLAY_CHUNK_BATCH_FINISHED, ID_PLAY_CHUNK_BATCH_START,
-    ID_PLAY_DISCONNECT, ID_PLAY_FORGET_LEVEL_CHUNK, ID_PLAY_GAME_EVENT, ID_PLAY_KEEP_ALIVE,
-    ID_PLAY_LEVEL_CHUNK_WITH_LIGHT, ID_PLAY_LOGIN, ID_PLAY_MOVE_ENTITY_POS,
-    ID_PLAY_MOVE_ENTITY_POS_ROT, ID_PLAY_MOVE_ENTITY_ROT, ID_PLAY_PLAYER_ABILITIES,
-    ID_PLAY_PLAYER_INFO_REMOVE, ID_PLAY_PLAYER_INFO_UPDATE, ID_PLAY_PLAYER_POSITION,
-    ID_PLAY_REMOVE_ENTITIES, ID_PLAY_ROTATE_HEAD, ID_PLAY_SET_CHUNK_CACHE_CENTER,
-    ID_PLAY_SET_CHUNK_CACHE_RADIUS, ID_PLAY_SET_DEFAULT_SPAWN_POSITION, ID_PLAY_SET_HELD_SLOT,
-    ID_PLAY_SET_TIME, ID_PLAY_SYSTEM_CHAT, ID_PLAY_TELEPORT_ENTITY,
+    ID_PLAY_ADD_ENTITY, ID_PLAY_BLOCK_UPDATE, ID_PLAY_CHUNK_BATCH_FINISHED,
+    ID_PLAY_CHUNK_BATCH_START, ID_PLAY_DISCONNECT, ID_PLAY_FORGET_LEVEL_CHUNK,
+    ID_PLAY_GAME_EVENT, ID_PLAY_KEEP_ALIVE, ID_PLAY_LEVEL_CHUNK_WITH_LIGHT, ID_PLAY_LOGIN,
+    ID_PLAY_MOVE_ENTITY_POS, ID_PLAY_MOVE_ENTITY_POS_ROT, ID_PLAY_MOVE_ENTITY_ROT,
+    ID_PLAY_PLAYER_ABILITIES, ID_PLAY_PLAYER_INFO_REMOVE, ID_PLAY_PLAYER_INFO_UPDATE,
+    ID_PLAY_PLAYER_POSITION, ID_PLAY_REMOVE_ENTITIES, ID_PLAY_ROTATE_HEAD,
+    ID_PLAY_SET_CHUNK_CACHE_CENTER, ID_PLAY_SET_CHUNK_CACHE_RADIUS,
+    ID_PLAY_SET_DEFAULT_SPAWN_POSITION, ID_PLAY_SET_HELD_SLOT, ID_PLAY_SET_TIME,
+    ID_PLAY_SYSTEM_CHAT, ID_PLAY_TELEPORT_ENTITY,
 };
 use crate::writer::Writer;
 
@@ -538,6 +539,40 @@ pub fn chat_component(name: &str, message: &str) -> String {
         json_escape(message)
     )
 }
+
+/// `clientbound/block_update`（0x07）：单个方块变化。
+///
+/// `state` 是全局方块状态 id（官方 `Block.BLOCK_STATE_REGISTRY` 的下标，
+/// 与区块调色板里用的是同一套 id）。
+pub fn write_block_update(w: &mut Writer, pos: BlockPos, state: u32) {
+    w.varint(ID_PLAY_BLOCK_UPDATE);
+    w.block_pos(pos);
+    w.varint(state as i32);
+}
+
+/// 构造一条 `serverbound/player_action`（测试客户端用）。
+pub fn write_sb_player_action(w: &mut Writer, action: i32, pos: BlockPos) {
+    w.varint(crate::ids::ID_SB_PLAY_PLAYER_ACTION);
+    w.varint(action);
+    w.block_pos(pos);
+    w.u8(0); // direction = DOWN
+    w.varint(0); // sequence
+}
+
+/// 从 `serverbound/player_action` 里取出 `(action, pos)`。
+///
+/// 26.2 的字段序：`action(varint enum)` → `pos(BlockPos)` → `direction(byte)` → `sequence(varint)`。
+/// `action == 0` 是 `START_DESTROY_BLOCK`（创造模式点一下就是它）。
+pub fn read_player_action(body: &[u8]) -> Option<(i32, BlockPos)> {
+    let mut r = crate::reader::Reader::new(body);
+    let _id = r.varint().ok()?;
+    let action = r.varint().ok()?;
+    let pos = r.block_pos().ok()?;
+    Some((action, pos))
+}
+
+/// `player_action` 里表示「开始破坏方块」的动作号。
+pub const ACTION_START_DESTROY_BLOCK: i32 = 0;
 
 /// 光照数据（`ClientboundLightUpdatePacketData`）。#[derive(Debug, Clone, Default)]
 pub struct LightData {

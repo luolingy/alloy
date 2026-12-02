@@ -140,6 +140,8 @@ pub struct JoinReport {
     pub entity_moves: usize,
     /// 收到 `system_chat` 的 JSON 组件（用于验证聊天广播）。
     pub chats: Vec<String>,
+    /// 收到 `block_update` 的 `(坐标, 状态 id)`。
+    pub block_updates: Vec<((i32, i32, i32), i32)>,
     /// 停止原因。
     pub stop_reason: String,
 }
@@ -152,6 +154,8 @@ pub struct ProbeClient {
     walk_to: Option<(f64, f64, f64)>,
     /// 进服后要发的一句话（用于验证聊天广播）。
     say: Option<String>,
+    /// 进服后要挖掉的方块（用于验证方块更新广播）。
+    break_at: Option<alloy_core::BlockPos>,
 }
 
 impl ProbeClient {
@@ -164,6 +168,7 @@ impl ProbeClient {
             log: FrameLog::new(),
             walk_to: None,
             say: None,
+            break_at: None,
         })
     }
 
@@ -175,6 +180,11 @@ impl ProbeClient {
     /// 进服后发一条聊天。
     pub fn say(&mut self, message: impl Into<String>) {
         self.say = Some(message.into());
+    }
+
+    /// 进服后挖掉一个方块。
+    pub fn break_block(&mut self, pos: alloy_core::BlockPos) {
+        self.break_at = Some(pos);
     }
 
     pub fn frames(&self) -> &[CapturedFrame] {
@@ -380,6 +390,12 @@ impl ProbeClient {
                         ids::ID_PLAY_FORGET_LEVEL_CHUNK => {
                             report.forgotten_chunks += 1;
                         }
+                        ids::ID_PLAY_BLOCK_UPDATE => {
+                            let mut r = Reader::new(&payload[1..]);
+                            if let (Ok(p), Ok(state)) = (r.block_pos(), r.varint()) {
+                                report.block_updates.push(((p.x, p.y, p.z), state));
+                            }
+                        }
                         ids::ID_PLAY_PLAYER_POSITION => {
                             let mut r = Reader::new(&payload[1..]);
                             let tid = r.varint().map_err(|e| e.to_string())?;
@@ -412,6 +428,16 @@ impl ProbeClient {
                                     .map(|d| d.as_millis() as i64)
                                     .unwrap_or(0);
                                 playpkt::write_sb_chat(&mut w, &msg, now);
+                                self.send(w.as_slice())?;
+                            }
+
+                            if let Some(pos) = self.break_at.take() {
+                                let mut w = Writer::new();
+                                playpkt::write_sb_player_action(
+                                    &mut w,
+                                    playpkt::ACTION_START_DESTROY_BLOCK,
+                                    pos,
+                                );
                                 self.send(w.as_slice())?;
                             }
                         }

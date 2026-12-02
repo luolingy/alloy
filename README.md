@@ -34,7 +34,8 @@
 | 多玩家 | ✅ tab 列表、互相看得见、移动同步、离开清理 |
 | 聊天 | ✅ 全服广播，JSON 转义防注入 |
 | Java 模组 | ✅ 三套加载器 API 的事件桥 + 方块注册回流 |
-| 方块破坏/放置 | ❌ 世界还是只读的 |
+| 挖掘方块 | ✅ 全服广播 `block_update`，改动区块重发 |
+| 放置方块 | ❌ 还没接 `use_item_on` |
 | 实体（生物/掉落物） | ❌ 只有玩家 |
 | 存档持久化 | ❌ 每次启动重新生成 |
 | 地形生成 | ❌ 只有超平坦 |
@@ -42,7 +43,7 @@
 ## 快速开始
 
 ```bash
-# 一键构建 + 跑全部测试（Rust 190 项 + Java 18 项断言）
+# 一键构建 + 跑全部测试（Rust 199 项 + Java 18 项断言）
 ./build.sh
 
 # 起服务器（一定要用 release，debug 慢 20 倍）
@@ -63,6 +64,9 @@ cd engine && cargo build --release -p alloy-server
 
 # 发一条聊天（另一个探针能看到）
 ./target/release/alloy-probe --addr 127.0.0.1:25565 --name Talker --say "hello"
+
+# 挖掉脚边一块方块，看服务端回 block_update
+./target/release/alloy-probe --addr 127.0.0.1:25565 --name Digger --break 1,-61,1
 ```
 
 ## 目录
@@ -105,6 +109,6 @@ Java 侧方块表由 Rust 侧派生（`tools/mcdata/gen-blocks.mjs`），`java/b
 ## 测试
 
 ```bash
-cd engine && cargo test     # 190 项
+cd engine && cargo test     # 199 项
 ./build.sh                  # 再加 Java 的 18 项断言
 ```
