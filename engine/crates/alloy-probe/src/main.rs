@@ -1,1 +1,149 @@
-fn main() {}
+//! Alloy 探针：模拟客户端连服务器，走完整条进服链路，并把收到的帧存成抓包证据。
+//!
+//! 用法：
+//! ```text
+//! # 只查状态
+//! alloy-probe --addr 127.0.0.1:25565 --status
+//!
+//! # 完整进服 + 导出抓包
+//! alloy-probe --addr 127.0.0.1:25565 --name AlloyProbe --out ./capture
+//! ```
+
+use std::time::Duration;
+
+use alloy_net::ProbeClient;
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut addr = "127.0.0.1:25565".to_string();
+    let mut name = "AlloyProbe".to_string();
+    let mut status_only = false;
+    let mut out: Option<String> = None;
+    let mut idle_ms = 3000u64;
+    let mut max_ms = 25000u64;
+
+    let mut i = 0;
+    while i < args.len() {
+        match (args[i].as_str(), args.get(i + 1).cloned()) {
+            ("--addr", Some(v)) => {
+                addr = v;
+                i += 2;
+            }
+            ("--name", Some(v)) => {
+                name = v;
+                i += 2;
+            }
+            ("--out", Some(v)) => {
+                out = Some(v);
+                i += 2;
+            }
+            ("--idle-ms", Some(v)) => {
+                idle_ms = v.parse().unwrap_or(3000);
+                i += 2;
+            }
+            ("--max-duration-ms", Some(v)) => {
+                max_ms = v.parse().unwrap_or(25000);
+                i += 2;
+            }
+            ("--status", _) => {
+                status_only = true;
+                i += 1;
+            }
+            ("--help" | "-h", _) => {
+                println!(
+                    "用法: alloy-probe [--addr HOST:PORT] [--name NAME] [--status] [--out DIR] \
+                     [--idle-ms N] [--max-duration-ms N]"
+                );
+                return;
+            }
+            _ => i += 1,
+        }
+    }
+
+    println!("[probe] 连接 {addr}");
+
+    if status_only {
+        match ProbeClient::connect(&addr) {
+            Ok(mut client) => match client.status() {
+                Ok((json, ms)) => {
+                    println!("[probe] status OK（{ms} ms）");
+                    println!("{json}");
+                }
+                Err(e) => {
+                    eprintln!("[probe] status 失败：{e}");
+                    std::process::exit(1);
+                }
+            },
+            Err(e) => {
+                eprintln!("[probe] 连接失败：{e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    let mut client = match ProbeClient::connect(&addr) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[probe] 连接失败：{e}");
+            std::process::exit(1);
+        }
+    };
+
+    let report = match client.join(&name, Duration::from_millis(idle_ms), Duration::from_millis(max_ms)) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("[probe] 进服失败：{e}");
+            std::process::exit(1);
+        }
+    };
+
+    println!("[probe] 是否进服: {}", if report.joined { "是" } else { "否" });
+    if let Some(uuid) = report.uuid {
+        println!("[probe] 玩家 UUID: {uuid}");
+    }
+    if let Some(sid) = report.session_id {
+        println!("[probe] sessionId: {sid}（v{}）", sid.version());
+    }
+    println!("[probe] login_finished 长度: {} 字节", report.login_finished_len);
+    if let Some(id) = report.player_id {
+        println!("[probe] entity id: {id}");
+    }
+    if let Some((x, y, z)) = report.position {
+        println!("[probe] 出生位置: ({x:.2}, {y:.2}, {z:.2})");
+    }
+    println!("[probe] 收到区块: {} 个", report.chunks);
+    println!("[probe] 收到帧: {} 个", client.log().len());
+    println!("[probe] 结束原因: {}", report.stop_reason);
+
+    // 按阶段统计
+    for (label, stage) in [
+        ("login", alloy_proto::Stage::Login),
+        ("config", alloy_proto::Stage::Configuration),
+        ("play", alloy_proto::Stage::Play),
+    ] {
+        let n = client.log().count_in_stage(stage);
+        if n > 0 {
+            println!("[probe]   {label}: {n} 帧");
+        }
+    }
+
+    if let Some(dir) = out {
+        if let Err(e) = dump(dir.as_str(), &client) {
+            eprintln!("[probe] 导出抓包失败：{e}");
+            std::process::exit(1);
+        }
+        println!("[probe] 抓包已写入 {dir}/frames.bin + index.tsv");
+    }
+
+    if !report.joined {
+        std::process::exit(2);
+    }
+}
+
+fn dump(dir: &str, client: &ProbeClient) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(format!("{dir}/frames.bin"), client.log().dump_frames())?;
+    std::fs::write(format!("{dir}/index.tsv"), client.log().dump_index())?;
+    Ok(())
+}

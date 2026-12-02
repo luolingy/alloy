@@ -154,6 +154,11 @@ impl ProbeClient {
         &self.log
     }
 
+    /// 设置 socket 读超时（探针需要靠超时判断「对端一段时间没发东西」）。
+    pub fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        self.conn.stream().set_read_timeout(timeout)
+    }
+
     fn record(&mut self, stage: Stage, payload: &[u8]) -> Result<i32, String> {
         let mut r = Reader::new(payload);
         let id = r.varint().map_err(|e| e.to_string())?;
@@ -217,6 +222,9 @@ impl ProbeClient {
     ) -> Result<JoinReport, String> {
         let mut report = JoinReport::default();
         let deadline = Instant::now() + max_duration;
+        // 让读操作可超时，才能实现 idle 判定
+        self.set_read_timeout(Some(Duration::from_millis(200)))
+            .map_err(|e| e.to_string())?;
 
         // ---- 登录 ----
         self.handshake(Stage::Login)?;

@@ -1,1 +1,333 @@
-fn main() {}
+//! Alloy 服务端主程序。
+//!
+//! 用法：
+//! ```text
+//! alloy-server [--addr 0.0.0.0:25565] [--seed 7] [--view-distance 4] [--motd "Alloy"]
+//! ```
+
+use std::sync::Arc;
+
+use alloy_core::{BlockPos, ChunkPos, Uuid};
+use alloy_net::{run_server, LogLevel, WorldProvider};
+use alloy_proto::packets::play::{self as playpkt, GameEvent, SpawnInfo};
+use alloy_proto::Writer;
+use alloy_world::{FlatWorld, GeneratedChunk};
+
+/// 命令行配置。
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    pub addr: String,
+    pub seed: i64,
+    pub view_distance: i32,
+    pub motd: String,
+    pub max_players: i32,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        ServerConfig {
+            addr: "0.0.0.0:25565".into(),
+            seed: 0,
+            view_distance: 4,
+            motd: "Alloy · Rust 引擎".into(),
+            max_players: 20,
+        }
+    }
+}
+
+/// 把 [`FlatWorld`] 接到网络层上。
+pub struct AlloyServer {
+    pub config: ServerConfig,
+    pub world: FlatWorld,
+}
+
+impl WorldProvider for AlloyServer {
+    fn motd(&self) -> String {
+        self.config.motd.clone()
+    }
+
+    fn max_players(&self) -> i32 {
+        self.config.max_players
+    }
+
+    fn view_distance(&self) -> i32 {
+        self.config.view_distance
+    }
+
+    fn spawn_info(&self) -> SpawnInfo {
+        SpawnInfo {
+            dimension_type: 0, // minecraft:dimension_type 注册表里 overworld = 0（抓包实测）
+            dimension: "minecraft:overworld".into(),
+            seed: self.world.seed,
+            game_type: 1, // 创造模式，方便查看世界
+            previous_game_type: -1,
+            is_debug: false,
+            is_flat: true,
+            has_last_death_location: false,
+            portal_cooldown: 0,
+            sea_level: 63,
+        }
+    }
+
+    fn spawn_position(&self) -> (f64, f64, f64) {
+        self.world.spawn_position()
+    }
+
+    fn config_packets(&self) -> Vec<Vec<u8>> {
+        alloy_world::config_packets()
+    }
+
+    fn play_intro(&self, player_id: i32, _name: &str, _uuid: Uuid) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let (sx, sy, sz) = self.world.spawn_position();
+        let center = ChunkPos::new((sx as i32) >> 4, (sz as i32) >> 4);
+        let radius = self.config.view_distance;
+
+        // 1) login
+        let mut w = Writer::new();
+        playpkt::write_login(
+            &mut w,
+            player_id,
+            false,
+            &["minecraft:overworld"],
+            self.config.max_players,
+            radius,
+            radius,
+            false,
+            true,
+            false,
+            &self.spawn_info(),
+            false, // online_mode
+            false, // enforces_secure_chat
+        );
+        out.push(w.into_vec());
+
+        // 2) 区块缓存中心与半径
+        let mut w = Writer::new();
+        playpkt::write_set_chunk_cache_center(&mut w, center.x, center.z);
+        out.push(w.into_vec());
+
+        let mut w = Writer::new();
+        playpkt::write_set_chunk_cache_radius(&mut w, radius);
+        out.push(w.into_vec());
+
+        // 3) 出生点 / 能力 / 游戏模式 / 时间
+        let mut w = Writer::new();
+        playpkt::write_set_default_spawn_position(
+            &mut w,
+            "minecraft:overworld",
+            BlockPos::new(0, self.world.surface_y + 1, 0),
+            0.0,
+            0.0,
+        );
+        out.push(w.into_vec());
+
+        let mut w = Writer::new();
+        playpkt::write_player_abilities(&mut w, true, false, true, true, 0.05, 0.1);
+        out.push(w.into_vec());
+
+        let mut w = Writer::new();
+        playpkt::write_game_event(&mut w, GameEvent::ChangeGameMode, 1.0);
+        out.push(w.into_vec());
+
+        let mut w = Writer::new();
+        playpkt::write_set_time(&mut w, 6000);
+        out.push(w.into_vec());
+
+        // 4) 区块（由近到远）
+        for chunk in self.chunks_around(center, radius) {
+            out.push(chunk_packet(&chunk));
+        }
+
+        // 5) 绝对传送
+        let mut w = Writer::new();
+        playpkt::write_player_position(&mut w, 1, (sx, sy, sz), (0.0, 0.0, 0.0), 0.0, 0.0, 0);
+        out.push(w.into_vec());
+
+        // 6) 欢迎语
+        let mut w = Writer::new();
+        playpkt::write_system_chat(
+            &mut w,
+            r#"{"text":"欢迎来到 Alloy（Rust 引擎 · MC 26.2）","color":"aqua"}"#,
+            false,
+        );
+        out.push(w.into_vec());
+
+        out
+    }
+
+    fn on_player_join(&self, name: &str, _uuid: Uuid) -> Vec<Vec<u8>> {
+        let mut w = Writer::new();
+        playpkt::write_system_chat(
+            &mut w,
+            &format!(r#"{{"text":"{name} 加入了游戏","color":"yellow"}}"#),
+            false,
+        );
+        vec![w.into_vec()]
+    }
+}
+
+impl AlloyServer {
+    pub fn new(config: ServerConfig) -> Self {
+        let world = FlatWorld::new(config.seed);
+        AlloyServer { config, world }
+    }
+
+    /// 中心区块周围 (2r+1)² 个区块，按距中心由近到远排序。
+    fn chunks_around(&self, center: ChunkPos, radius: i32) -> Vec<GeneratedChunk> {
+        let mut positions = Vec::new();
+        for dx in -radius..=radius {
+            for dz in -radius..=radius {
+                positions.push(ChunkPos::new(center.x + dx, center.z + dz));
+            }
+        }
+        positions.sort_by_key(|p| p.distance(center));
+        positions.iter().map(|p| self.world.generate_chunk(*p)).collect()
+    }
+}
+
+/// 把一个区块编码成 `level_chunk_with_light` 包。
+pub fn chunk_packet(chunk: &GeneratedChunk) -> Vec<u8> {
+    let mut w = Writer::with_capacity(4096);
+    playpkt::write_level_chunk_with_light(
+        &mut w,
+        chunk.pos,
+        &chunk.heightmaps_bytes(),
+        &chunk.sections_bytes(),
+        &chunk.light_data(),
+    );
+    w.into_vec()
+}
+
+fn main() {
+    let mut config = ServerConfig::default();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut i = 0;
+    while i < args.len() {
+        let key = args[i].as_str();
+        let value = args.get(i + 1).cloned();
+        match (key, value) {
+            ("--addr", Some(v)) => {
+                config.addr = v;
+                i += 2;
+            }
+            ("--seed", Some(v)) => {
+                config.seed = v.parse().unwrap_or(0);
+                i += 2;
+            }
+            ("--view-distance", Some(v)) => {
+                config.view_distance = v.parse().unwrap_or(4);
+                i += 2;
+            }
+            ("--motd", Some(v)) => {
+                config.motd = v;
+                i += 2;
+            }
+            ("--help" | "-h", _) => {
+                println!("用法: alloy-server [--addr HOST:PORT] [--seed N] [--view-distance N] [--motd TEXT]");
+                return;
+            }
+            _ => i += 1,
+        }
+    }
+
+    println!(
+        "[alloy] 启动：seed={} 视距={} motd={}",
+        config.seed, config.view_distance, config.motd
+    );
+    let addr = config.addr.clone();
+    let server = Arc::new(AlloyServer::new(config));
+    if let Err(e) = run_server(&addr, server, LogLevel::ON) {
+        eprintln!("[alloy] 服务端退出：{e}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_proto::Reader;
+
+    fn server() -> AlloyServer {
+        AlloyServer::new(ServerConfig::default())
+    }
+
+    #[test]
+    fn play_intro_starts_with_login() {
+        let s = server();
+        let packets = s.play_intro(1, "tester", Uuid::offline_player("tester"));
+        assert_eq!(packets[0][0] as i32, alloy_proto::ids::ID_PLAY_LOGIN);
+    }
+
+    #[test]
+    fn play_intro_contains_expected_chunk_count() {
+        let mut config = ServerConfig::default();
+        config.view_distance = 2;
+        let s = AlloyServer::new(config);
+        let packets = s.play_intro(1, "tester", Uuid::offline_player("tester"));
+        let chunks = packets
+            .iter()
+            .filter(|p| p[0] as i32 == alloy_proto::ids::ID_PLAY_LEVEL_CHUNK_WITH_LIGHT)
+            .count();
+        assert_eq!(chunks, 25, "视距 2 → 5×5=25 个区块");
+    }
+
+    #[test]
+    fn play_intro_ends_with_position_and_chat() {
+        let s = server();
+        let packets = s.play_intro(1, "tester", Uuid::offline_player("tester"));
+        let n = packets.len();
+        assert_eq!(packets[n - 2][0] as i32, alloy_proto::ids::ID_PLAY_PLAYER_POSITION);
+        assert_eq!(packets[n - 1][0] as i32, alloy_proto::ids::ID_PLAY_SYSTEM_CHAT);
+    }
+
+    #[test]
+    fn chunks_are_sorted_nearest_first() {
+        let s = server();
+        let chunks = s.chunks_around(ChunkPos::new(0, 0), 2);
+        assert_eq!(chunks.len(), 25);
+        assert_eq!(chunks[0].pos, ChunkPos::new(0, 0));
+        let mut last = 0;
+        for c in &chunks {
+            let d = c.pos.distance(ChunkPos::new(0, 0));
+            assert!(d >= last, "区块没有按距离排序");
+            last = d;
+        }
+    }
+
+    #[test]
+    fn spawn_info_dimension_is_overworld_zero() {
+        let s = server();
+        let info = s.spawn_info();
+        assert_eq!(info.dimension_type, 0);
+        assert_eq!(info.dimension, "minecraft:overworld");
+    }
+
+    #[test]
+    fn chunk_packet_decodes() {
+        let s = server();
+        let chunk = s.world.generate_chunk(ChunkPos::new(1, 1));
+        let packet = chunk_packet(&chunk);
+        assert_eq!(packet[0] as i32, alloy_proto::ids::ID_PLAY_LEVEL_CHUNK_WITH_LIGHT);
+        let mut r = Reader::new(&packet[1..]);
+        assert_eq!(r.i32().unwrap(), 1);
+        assert_eq!(r.i32().unwrap(), 1);
+    }
+
+    #[test]
+    fn bench_play_intro() {
+        let s = AlloyServer::new(ServerConfig { view_distance: 2, ..Default::default() });
+        let t = std::time::Instant::now();
+        let packets = s.play_intro(1, "x", Uuid::offline_player("x"));
+        eprintln!("play_intro: {} 包, {} ms", packets.len(), t.elapsed().as_millis());
+        let total: usize = packets.iter().map(|p| p.len()).sum();
+        eprintln!("总字节 {}", total);
+    }
+
+    #[test]
+    fn config_packets_are_non_empty() {
+        let s = server();
+        let packets = s.config_packets();
+        assert!(packets.len() >= 30);
+    }
+}

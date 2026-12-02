@@ -139,11 +139,41 @@ pub fn compute_sky_light(opacity: impl Fn(usize, i32, usize) -> u8) -> SkyLight 
     }
 
     // 2) 六邻 BFS 泛洪
+    //
+    // 只把「有可能照亮邻居」的格子入队：
+    // - 光 < 15 的格子可能把更暗的邻居提亮；
+    // - 光 == 15 的格子只有在旁边存在明显更暗的格子时才需要扩散
+    //   （否则整个天空都入队，一次要处理 9 万多个格子，白白卡住进服）。
     let mut queue: VecDeque<(usize, usize, usize)> = VecDeque::new();
     for layer in 1..=SECTION_COUNT as usize {
         for i in 0..LAYER_VALUES {
-            if values[layer * LAYER_VALUES + i] > 0 {
-                queue.push_back((layer, i, values[layer * LAYER_VALUES + i] as usize));
+            let light = values[layer * LAYER_VALUES + i];
+            if light == 0 {
+                continue;
+            }
+            let needs_spread = light < MAX_LIGHT || {
+                let local_y = i / 256;
+                let z = (i % 256) / 16;
+                let x = i % 16;
+                let world_y = (layer as i32 - 1 + MIN_SECTION_Y) * SECTION_HEIGHT + local_y as i32;
+                Direction::ALL.iter().any(|d| {
+                    let (dx, dy, dz) = d.offset();
+                    let (nx, nz, ny) = (x as i32 + dx, z as i32 + dz, world_y + dy);
+                    if !(0..16).contains(&nx) || !(0..16).contains(&nz) {
+                        return false;
+                    }
+                    let n_section = ny.div_euclid(SECTION_HEIGHT) - MIN_SECTION_Y;
+                    if !(0..SECTION_COUNT).contains(&n_section) {
+                        return false;
+                    }
+                    let n_local_y = ny.rem_euclid(SECTION_HEIGHT) as usize;
+                    let n_index = (n_local_y * 16 + nz as usize) * 16 + nx as usize;
+                    let n_light = values[(n_section as usize + 1) * LAYER_VALUES + n_index];
+                    n_light < light - 1
+                })
+            };
+            if needs_spread {
+                queue.push_back((layer, i, light as usize));
             }
         }
     }

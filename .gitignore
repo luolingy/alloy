@@ -1,5 +1,7 @@
 target/
+target-rel/
 *.class
 out/
 .gradle/
 *.log
+java/build/
