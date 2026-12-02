@@ -5,7 +5,8 @@
 //! alloy-server [--addr 0.0.0.0:25565] [--seed 7] [--view-distance 4] [--motd "Alloy"]
 //! ```
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use alloy_core::{BlockPos, ChunkPos, Uuid};
 use alloy_net::{run_server, LogLevel, WorldProvider};
@@ -39,7 +40,17 @@ impl Default for ServerConfig {
 pub struct AlloyServer {
     pub config: ServerConfig,
     pub world: FlatWorld,
+    /// 已编码好的区块包缓存（`ChunkPos → 包体`）。
+    ///
+    /// 生成 + 编码一个区块约 1.5 ms，一个玩家进服要 25～81 个区块；
+    /// 多玩家时每个人都要重算一遍完全没必要。缓存命中后只剩一次 `clone`（微秒级）。
+    /// 上限 [CHUNK_CACHE_LIMIT] 个，超了就整体清空（超平坦世界重算很便宜，
+    /// 用 LRU 的复杂度不值当）。
+    chunks: Mutex<HashMap<ChunkPos, Arc<Vec<u8>>>>,
 }
+
+/// 区块缓存上限（视距 8 时一个玩家要 289 块，留足余量）。
+const CHUNK_CACHE_LIMIT: usize = 4096;
 
 impl WorldProvider for AlloyServer {
     fn motd(&self) -> String {
@@ -145,8 +156,8 @@ impl WorldProvider for AlloyServer {
         playpkt::write_chunk_batch_start(&mut w);
         out.push(w.into_vec());
 
-        for chunk in &chunks {
-            out.push(chunk_packet(chunk));
+        for packet in &chunks {
+            out.push(packet.clone());
         }
 
         let mut w = Writer::new();
@@ -171,7 +182,7 @@ impl WorldProvider for AlloyServer {
     }
 
     fn chunk_packet(&self, pos: ChunkPos) -> Option<Vec<u8>> {
-        Some(chunk_packet(&self.world.generate_chunk(pos)))
+        Some(self.cached_chunk(pos))
     }
 
     fn on_player_join(&self, name: &str, _uuid: Uuid) -> Vec<Vec<u8>> {
@@ -188,11 +199,34 @@ impl WorldProvider for AlloyServer {
 impl AlloyServer {
     pub fn new(config: ServerConfig) -> Self {
         let world = FlatWorld::new(config.seed);
-        AlloyServer { config, world }
+        AlloyServer {
+            config,
+            world,
+            chunks: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// 取一个区块的包体，命中缓存就直接克隆。
+    fn cached_chunk(&self, pos: ChunkPos) -> Vec<u8> {
+        if let Some(hit) = self.chunks.lock().unwrap().get(&pos) {
+            return hit.as_ref().clone();
+        }
+        let packet = Arc::new(chunk_packet(&self.world.generate_chunk(pos)));
+        let mut cache = self.chunks.lock().unwrap();
+        if cache.len() >= CHUNK_CACHE_LIMIT {
+            cache.clear();
+        }
+        cache.insert(pos, Arc::clone(&packet));
+        packet.as_ref().clone()
+    }
+
+    /// 缓存里的区块数（测试用）。
+    pub fn cached_chunk_count(&self) -> usize {
+        self.chunks.lock().unwrap().len()
     }
 
     /// 中心区块周围 (2r+1)² 个区块，按距中心由近到远排序。
-    fn chunks_around(&self, center: ChunkPos, radius: i32) -> Vec<GeneratedChunk> {
+    fn chunks_around(&self, center: ChunkPos, radius: i32) -> Vec<Vec<u8>> {
         let mut positions = Vec::new();
         for dx in -radius..=radius {
             for dz in -radius..=radius {
@@ -200,7 +234,7 @@ impl AlloyServer {
             }
         }
         positions.sort_by_key(|p| p.distance(center));
-        positions.iter().map(|p| self.world.generate_chunk(*p)).collect()
+        positions.iter().map(|p| self.cached_chunk(*p)).collect()
     }
 }
 
@@ -332,13 +366,36 @@ mod tests {
         let s = server();
         let chunks = s.chunks_around(ChunkPos::new(0, 0), 2);
         assert_eq!(chunks.len(), 25);
-        assert_eq!(chunks[0].pos, ChunkPos::new(0, 0));
+        // 包体里紧跟 packet id 的就是 chunkX / chunkZ（两个 i32）
+        let mut r = Reader::new(&chunks[0][1..]);
+        assert_eq!(r.i32().unwrap(), 0);
+        assert_eq!(r.i32().unwrap(), 0);
+
         let mut last = 0;
         for c in &chunks {
-            let d = c.pos.distance(ChunkPos::new(0, 0));
+            let mut r = Reader::new(&c[1..]);
+            let pos = ChunkPos::new(r.i32().unwrap(), r.i32().unwrap());
+            let d = pos.distance(ChunkPos::new(0, 0));
             assert!(d >= last, "区块没有按距离排序");
             last = d;
         }
+    }
+
+    #[test]
+    fn chunk_cache_reuses_encoded_packets() {
+        let s = server();
+        assert_eq!(s.cached_chunk_count(), 0);
+
+        let first = s.cached_chunk(ChunkPos::new(3, 4));
+        assert_eq!(s.cached_chunk_count(), 1);
+
+        let second = s.cached_chunk(ChunkPos::new(3, 4));
+        assert_eq!(s.cached_chunk_count(), 1, "同一个区块不该重复缓存");
+        assert_eq!(first, second, "缓存命中和首次生成必须逐字节相同");
+
+        // 换一个区块才增长
+        let _ = s.cached_chunk(ChunkPos::new(3, 5));
+        assert_eq!(s.cached_chunk_count(), 2);
     }
 
     #[test]
@@ -365,9 +422,23 @@ mod tests {
         let s = AlloyServer::new(ServerConfig { view_distance: 2, ..Default::default() });
         let t = std::time::Instant::now();
         let packets = s.play_intro(1, "x", Uuid::offline_player("x"));
-        eprintln!("play_intro: {} 包, {} ms", packets.len(), t.elapsed().as_millis());
+        eprintln!("play_intro 首次: {} 包, {} ms", packets.len(), t.elapsed().as_millis());
         let total: usize = packets.iter().map(|p| p.len()).sum();
         eprintln!("总字节 {}", total);
+
+        // 第二个玩家进来时区块全在缓存里
+        let t = std::time::Instant::now();
+        let packets2 = s.play_intro(2, "y", Uuid::offline_player("y"));
+        eprintln!("play_intro 缓存命中: {} 包, {} ms", packets2.len(), t.elapsed().as_millis());
+
+        // 只有 login 包里的 playerId 不同，区块包必须逐字节一致
+        let chunks = |v: &Vec<Vec<u8>>| -> Vec<Vec<u8>> {
+            v.iter()
+                .filter(|p| p[0] as i32 == alloy_proto::ids::ID_PLAY_LEVEL_CHUNK_WITH_LIGHT)
+                .cloned()
+                .collect()
+        };
+        assert_eq!(chunks(&packets), chunks(&packets2), "缓存命中不该改变区块内容");
     }
 
     #[test]
