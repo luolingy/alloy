@@ -185,6 +185,17 @@ impl WorldProvider for AlloyServer {
         playpkt::write_player_position(&mut w, 1, (sx, sy, sz), (0.0, 0.0, 0.0), 0.0, 0.0, 0);
         out.push(w.into_vec());
 
+        // 5.5) 「地形发完了」—— 不发给这个包，客户端会一直停在「加载地形」界面。
+        //
+        // 客户端 `LevelLoadTracker` 是个三段状态机：
+        //   WaitingForServer --(收到 LEVEL_CHUNKS_LOAD_START)--> WaitingForPlayerChunk
+        //   --(玩家所在区块渲染完)--> ClientLevelReady --(延迟 500ms)--> 关界面
+        // 原版在 `ServerPlayer` 发完首批区块后补这一发；我们之前漏了，
+        // 于是状态机永远停在第一段。事件 id = 13，参数是 0.0。
+        let mut w = Writer::new();
+        playpkt::write_game_event(&mut w, GameEvent::WaitForLevelChunks, 0.0);
+        out.push(w.into_vec());
+
         // 6) 欢迎语
         let mut w = Writer::new();
         playpkt::write_system_chat(
@@ -586,6 +597,35 @@ mod tests {
         assert_eq!(packets[0][0] as i32, alloy_proto::ids::ID_PLAY_LOGIN);
     }
 
+    /// 少了这个包，客户端会永远停在「加载地形」。
+    ///
+    /// `LevelLoadTracker` 是 WaitingForServer → WaitingForPlayerChunk →
+    /// ClientLevelReady 的三段状态机，只有 `LEVEL_CHUNKS_LOAD_START`（事件 13）
+    /// 能把第一段推到第二段。
+    #[test]
+    fn play_intro_tells_the_client_chunks_are_loaded() {
+        let s = server();
+        let packets = s.play_intro(1, "tester", Uuid::offline_player("tester"));
+
+        let ev = packets
+            .iter()
+            .find(|p| p[0] as i32 == alloy_proto::ids::ID_PLAY_GAME_EVENT && p[1] == 13)
+            .expect("必须发 game_event(LEVEL_CHUNKS_LOAD_START=13)");
+        assert_eq!(ev.len(), 6, "u8 事件 + f32 参数");
+        assert_eq!(&ev[2..6], &[0, 0, 0, 0], "参数是 0.0");
+
+        // 必须在区块之后 —— 客户端那时才认为地形到齐了
+        let last_chunk = packets
+            .iter()
+            .rposition(|p| p[0] as i32 == alloy_proto::ids::ID_PLAY_LEVEL_CHUNK_WITH_LIGHT)
+            .unwrap();
+        let ev_at = packets
+            .iter()
+            .rposition(|p| p[0] as i32 == alloy_proto::ids::ID_PLAY_GAME_EVENT && p[1] == 13)
+            .unwrap();
+        assert!(ev_at > last_chunk, "13 号事件要在区块之后");
+    }
+
     #[test]
     fn play_intro_contains_expected_chunk_count() {
         let mut config = ServerConfig::default();
@@ -604,7 +644,9 @@ mod tests {
         let s = server();
         let packets = s.play_intro(1, "tester", Uuid::offline_player("tester"));
         let n = packets.len();
-        assert_eq!(packets[n - 2][0] as i32, alloy_proto::ids::ID_PLAY_PLAYER_POSITION);
+        // 顺序：… → player_position → game_event(13) → system_chat
+        assert_eq!(packets[n - 3][0] as i32, alloy_proto::ids::ID_PLAY_PLAYER_POSITION);
+        assert_eq!(packets[n - 2][0] as i32, alloy_proto::ids::ID_PLAY_GAME_EVENT);
         assert_eq!(packets[n - 1][0] as i32, alloy_proto::ids::ID_PLAY_SYSTEM_CHAT);
     }
 

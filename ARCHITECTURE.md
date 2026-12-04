@@ -112,6 +112,16 @@ chunk_batch_start → N × level_chunk_with_light → chunk_batch_finished(N)
 客户端靠 `finished` 里的数量回算「每 tick 想要多少区块」。少了这两个包，
 它会一直以为地形没发完。
 
+★ 区块 + 传送之后还要补一发 `game_event(LEVEL_CHUNKS_LOAD_START = 13, 0.0)`。
+客户端 `LevelLoadTracker` 是三段状态机：
+
+```
+WaitingForServer --(game_event 13)--> WaitingForPlayerChunk --(玩家区块渲染完)--> ClientLevelReady
+```
+
+少了这个包，状态机停在第一段，**永远卡在「加载地形」界面**（不报错，日志里
+只有一堆 `client_tick_end`）。原版是在 `ServerPlayer` 发完首批区块后补的。
+
 ### 4.4 光照
 
 - 26 层掩码 = 段数 24 + 世界下方 1 + 世界上方 1
