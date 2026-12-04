@@ -311,6 +311,8 @@ cd F:/luolingy/rust-mc/engine
 | `IEventBus` 写成 class | `VerifyError` | 必须是 **interface**（`INVOKEINTERFACE` vs `INVOKECLASS`） |
 | 类加载器懒加载 | 提前关模组 jar → 崩 | 不能提前关闭 jar |
 | `BitSet.toLongArray()` 有裁剪 | 光照掩码长度对不上 | 尾部全 0 的 long 要裁掉 |
+| 调色板容器的 long 数组**不带长度前缀** | 客户端解区块包时 `readShort` 越界（`readerIndex(2245) + length(2) exceeds writerIndex(2246)`），整段错位 | `PalettedContainer$Data.write` 用的是 `writeFixedSizeLongArray`，个数由 `bits` 算。写成「VarInt 个数 + long 数组」就多 2 字节 |
+| `read_exact` + 读超时 = 丢半帧 | 偶发的包损坏 / 后续包全部错位 | 服务端用 50ms 读超时做定时任务，`read_exact` 在帧中间超时会丢掉已读字节。改成「内部缓冲 + `take_frame` 增量拼帧」 |
 | **bundle 分隔符不是 `addPacket` 注册的** | 客户端把 `level_chunk_with_light` 当 `keep_alive`、把 `login` 当 `light_update`（报 `LongArray with size 114 is bigger than allowed 6`） | `clientbound/play` 的 id 0 是 `ClientboundBundleDelimiterPacket`，由 `ProtocolInfoBuilder.withBundlePacket` 占住。只扫 `addPacket` 会整表左移一位。**服务端方向没有这个包** |
 | 组件在线上是 NBT 不是 JSON | `Invalid tag id: 72`（72 就是 `{` 后面的长度字节） | `ComponentSerialization.STREAM_CODEC` 走 `writeNbt`：`0A` + compound；字符串是 **u16 长度**，不是 VarInt |
 | 光照衰减 | 数值偏大 | 是 `1 + opacity`，不是 `max(1, opacity)` |

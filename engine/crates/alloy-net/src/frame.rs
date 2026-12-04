@@ -189,6 +189,10 @@ fn wire_dump() -> Option<std::fs::File> {
 }
 
 /// 从 reader 读一帧（返回包体）。
+///
+/// ★ 只在**没有读超时**的场合用（比如探针客户端）。
+/// 服务端连接设了 50ms 读超时来做定时任务，`read_exact` 读到一半超时会把
+/// 已读的字节丢掉，之后整条流都错位 —— 那种场合必须用 [`take_frame`]。
 pub fn read_frame<R: Read>(r: &mut R, threshold: Option<u32>) -> Result<Vec<u8>> {
     let len = read_varint(r)?;
     if len < 0 {
@@ -201,6 +205,46 @@ pub fn read_frame<R: Read>(r: &mut R, threshold: Option<u32>) -> Result<Vec<u8>>
     let mut body = vec![0u8; len];
     r.read_exact(&mut body)?;
     decode_frame_body(&body, threshold)
+}
+
+/// 从缓冲区里尝试取出一个完整帧（返回包体）。
+///
+/// - `Ok(Some(body))`：取走一帧，缓冲区里剩下的留给下一次
+/// - `Ok(None)`：数据还不够，调用方应该继续读 socket 再试
+///
+/// 和 [`read_frame`] 的区别是**绝不消费半帧**：数据不够时缓冲区原样不动。
+/// 读超时（`WouldBlock` / `TimedOut`）之后接着读也不会丢字节。
+pub fn take_frame(buf: &mut Vec<u8>, threshold: Option<u32>) -> Result<Option<Vec<u8>>> {
+    let Some((len, prefix_len)) = peek_varint(buf) else {
+        return Ok(None);
+    };
+    if len < 0 {
+        return Err(FrameError::BadCompressionHeader);
+    }
+    let len = len as usize;
+    if len > MAX_FRAME_SIZE {
+        return Err(FrameError::FrameTooLarge(len));
+    }
+    let total = prefix_len + len;
+    if buf.len() < total {
+        return Ok(None);
+    }
+    let body = buf[prefix_len..total].to_vec();
+    buf.drain(..total);
+    decode_frame_body(&body, threshold).map(Some)
+}
+
+/// 只看不取：从字节切片里读一个 VarInt（不完整或超长返回 `None`）。
+fn peek_varint(buf: &[u8]) -> Option<(i32, usize)> {
+    let mut value: u32 = 0;
+    for i in 0..5 {
+        let b = *buf.get(i)?;
+        value |= ((b & 0x7F) as u32) << (7 * i);
+        if b & 0x80 == 0 {
+            return Some((value as i32, i + 1));
+        }
+    }
+    None
 }
 
 #[cfg(test)]

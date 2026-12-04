@@ -11,9 +11,12 @@
 //! 调色板容器（`PalettedContainer$Data.write`）：
 //! ```text
 //! u8    bitsPerEntry
-//! bits == 0 → VarInt 单值
-//! bits  > 0 → VarInt 调色板长度 + 每项 VarInt，然后 VarInt long 数 + long 数组
+//! bits == 0 → VarInt 单值（没有 long 数组）
+//! bits  > 0 → VarInt 调色板长度 + 每项 VarInt，然后 long 数组
 //! ```
+//!
+//! ★ long 数组**不带长度前缀**（`writeFixedSizeLongArray` / `readFixedSizeLongArray`），
+//! 个数由 `bits` 和容量算出来。写成「VarInt 个数 + long 数组」会整段错位。
 
 use alloy_core::{BlockStateId, MIN_SECTION_Y, SECTION_COUNT};
 
@@ -125,6 +128,10 @@ pub fn encode_paletted(values: &[u32], min_bits: u8, global_bits: u8) -> Vec<u8>
     let values_per_long = (64 / bits as usize).max(1);
     let long_count = values.len().div_ceil(values_per_long);
     let mut longs = vec![0u64; long_count];
+    // ★ long 数组**不带长度前缀**：26.2 的 `Data.write` 用的是
+    // `writeFixedSizeLongArray`（只写 long 本身），读侧 `readFixedSizeLongArray`
+    // 按 `storage.getRaw().length` 读固定个数。多写一个 VarInt 会让客户端
+    // 把长度当成第一个 long 的低位，整段错位。
     let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
 
     for (i, v) in values.iter().enumerate() {
@@ -138,7 +145,6 @@ pub fn encode_paletted(values: &[u32], min_bits: u8, global_bits: u8) -> Vec<u8>
         longs[long_index] |= (value & mask) << bit_index;
     }
 
-    write_varint(&mut out, long_count as i32);
     for l in longs {
         out.extend_from_slice(&l.to_be_bytes());
     }
@@ -281,8 +287,8 @@ mod tests {
         assert_eq!(out[1], 2, "调色板长度 2");
         // 调色板是「首次出现序」：index 0 是 1，所以先出现 1 再出现 0
         assert_eq!(&out[2..4], &[1, 0], "调色板内容按首次出现排序");
-        // long 数量 = 4096/16 = 256，VarInt 编码是 0x80 0x02
-        assert_eq!(&out[4..6], &[0x80, 0x02], "long 数量 256");
+        // long 数组紧跟调色板，**没有**长度前缀：4096/16 = 256 个 long
+        assert_eq!(out.len(), 4 + 256 * 8, "long 数组不带长度前缀");
     }
 
     #[test]
@@ -293,11 +299,10 @@ mod tests {
         values[16] = 1;
         values[17] = 2;
         let out = encode_paletted(&values, MIN_BLOCK_BITS, 15);
-        // 用解析的方式定位 long 数组，别手算偏移（long_count=256 的 VarInt 是 2 字节）
+        // 用解析的方式定位 long 数组，别手算偏移
         let mut i = 1usize;
         let pal_len = read_varint(&out, &mut i) as usize;
         i += pal_len;
-        let _long_count = read_varint(&out, &mut i);
         let long_start = i;
         let first = u64::from_be_bytes(out[long_start..long_start + 8].try_into().unwrap());
         let second = u64::from_be_bytes(out[long_start + 8..long_start + 16].try_into().unwrap());
@@ -357,5 +362,58 @@ mod tests {
         let sections: Vec<Section> = (0..SECTION_COUNT_USIZE).map(|_| Section::air()).collect();
         let bytes = encode_sections(&sections, 40);
         assert!(bytes.len() >= SECTION_COUNT_USIZE * 4);
+    }
+
+    /// 按 26.2 客户端 `LevelChunkSection.read` 的规则跳过一个调色板容器。
+    ///
+    /// 和我们的编码**故意分开实现**：这边只看线上规则（`bits` 决定 long 个数，
+    /// long 数组没有长度前缀），不复用 `encode_paletted`，否则写错了一起错。
+    fn skip_paletted_like_client(buf: &[u8], i: &mut usize, volume: usize) {
+        let bits = buf[*i];
+        *i += 1;
+        if bits == 0 {
+            // 单值调色板：一个 VarInt 值，没有 long 数组
+            let _ = read_varint(buf, i);
+            return;
+        }
+        if bits <= MAX_LOCAL_BITS {
+            let pal_len = read_varint(buf, i) as usize;
+            for _ in 0..pal_len {
+                let _ = read_varint(buf, i);
+            }
+        }
+        let per_long = (64 / bits as usize).max(1);
+        *i += volume.div_ceil(per_long) * 8;
+    }
+
+    #[test]
+    fn sections_read_back_like_the_client() {
+        // 一段混合 + 23 段空气：覆盖 bits>0 和 bits==0 两条路径
+        let mut values = vec![0u32; SECTION_VOLUME];
+        for v in values.iter_mut().take(1024) {
+            *v = 3;
+        }
+        let mut sections = vec![Section::Paletted(values)];
+        sections.extend((1..SECTION_COUNT_USIZE).map(|_| Section::air()));
+
+        let bytes = encode_sections(&sections, 40);
+        let mut i = 0usize;
+        for s in 0..SECTION_COUNT_USIZE {
+            i += 4; // nonEmptyBlockCount + fluidCount
+            skip_paletted_like_client(&bytes, &mut i, SECTION_VOLUME);
+            skip_paletted_like_client(&bytes, &mut i, BIOME_VOLUME);
+            assert!(i <= bytes.len(), "第 {s} 段解析越界（{i} > {}）", bytes.len());
+        }
+        assert_eq!(i, bytes.len(), "客户端读完之后必须一个字节不剩");
+    }
+
+    #[test]
+    fn long_array_has_no_length_prefix() {
+        // 4 位、4096 格 → 256 个 long；编码长度必须是
+        // 1(bits) + 1(调色板长度) + 2(调色板) + 256*8，一个前缀都不多。
+        let mut values = vec![0u32; SECTION_VOLUME];
+        values[0] = 1;
+        let out = encode_paletted(&values, MIN_BLOCK_BITS, 15);
+        assert_eq!(out.len(), 1 + 1 + 2 + 256 * 8);
     }
 }

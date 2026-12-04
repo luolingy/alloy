@@ -14,6 +14,11 @@ pub struct Connection<S> {
     stage: Stage,
     /// 对端描述（日志用）。
     peer: String,
+    /// 已从 socket 读进来、但还没凑成一个完整帧的字节。
+    ///
+    /// 服务端用 50ms 读超时轮询收件箱，`read` 随时可能在帧中间返回
+    /// `WouldBlock`。这些字节必须先攒着，否则超时一次就丢半帧。
+    read_buf: Vec<u8>,
 }
 
 impl<S: Read + Write> Connection<S> {
@@ -23,6 +28,7 @@ impl<S: Read + Write> Connection<S> {
             compression: None,
             stage: Stage::Handshake,
             peer: peer.into(),
+            read_buf: Vec::new(),
         }
     }
 
@@ -48,16 +54,32 @@ impl<S: Read + Write> Connection<S> {
     }
 
     /// 读一个包体（已解压、去长度前缀）。
+    ///
+    /// 读超时时返回 `FrameError::Io(WouldBlock/TimedOut)`，但**已经读到的字节
+    /// 留在内部缓冲里**，下次调用接着拼帧，不会丢数据。
     pub fn read_packet(&mut self) -> Result<Vec<u8>> {
-        let body = frame::read_frame(&mut self.stream, self.compression)?;
-        if trace_enabled() {
-            eprintln!(
-                "[trace] <- {} len={}",
-                describe_packet(self.stage, Flow::Serverbound, &body),
-                body.len()
-            );
+        loop {
+            if let Some(body) = frame::take_frame(&mut self.read_buf, self.compression)? {
+                if trace_enabled() {
+                    eprintln!(
+                        "[trace] <- {} len={}",
+                        describe_packet(self.stage, Flow::Serverbound, &body),
+                        body.len()
+                    );
+                }
+                return Ok(body);
+            }
+            let mut chunk = [0u8; 16 * 1024];
+            match self.stream.read(&mut chunk) {
+                Ok(0) => {
+                    return Err(FrameError::Io(std::io::Error::from(
+                        std::io::ErrorKind::UnexpectedEof,
+                    )))
+                }
+                Ok(n) => self.read_buf.extend_from_slice(&chunk[..n]),
+                Err(e) => return Err(FrameError::Io(e)),
+            }
         }
-        Ok(body)
     }
 
     /// 写一个包体。
@@ -181,5 +203,91 @@ mod tests {
         // 141 不在 play clientbound 表里（最大 140），用两字节 VarInt 表示
         let s = describe_packet(Stage::Play, Flow::Clientbound, &[0x8D, 0x01]);
         assert!(s.contains("未知"), "实际: {s}");
+    }
+
+    /// 一次给一小段数据，下一次就超时 —— 模拟服务端的 50ms 读超时。
+    struct Trickle {
+        data: Vec<u8>,
+        pos: usize,
+        step: usize,
+        next_blocks: bool,
+    }
+
+    impl Read for Trickle {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            if self.next_blocks {
+                self.next_blocks = false;
+                return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+            }
+            self.next_blocks = true;
+            if self.pos >= self.data.len() {
+                return Ok(0);
+            }
+            let n = self.step.min(self.data.len() - self.pos).min(out.len());
+            out[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    impl Write for Trickle {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn timeout_in_the_middle_of_a_frame_keeps_the_bytes() {
+        let payload = vec![0x2Au8; 300];
+        let mut wire = Vec::new();
+        frame::write_frame(&mut wire, &payload, None).unwrap();
+
+        let mut c = Connection::new(
+            Trickle {
+                data: wire,
+                pos: 0,
+                step: 17,
+                next_blocks: false,
+            },
+            "test",
+        );
+
+        let mut timeouts = 0;
+        loop {
+            match c.read_packet() {
+                Ok(body) => {
+                    assert_eq!(body, payload, "拼出来的包必须完整");
+                    break;
+                }
+                Err(FrameError::Io(e))
+                    if e.kind() == std::io::ErrorKind::WouldBlock =>
+                {
+                    timeouts += 1;
+                    assert!(timeouts < 500, "不该一直超时");
+                }
+                Err(e) => panic!("意外错误: {e}"),
+            }
+        }
+        assert!(timeouts > 0, "这个用例必须至少超时一次，否则没测到点子上");
+    }
+
+    #[test]
+    fn take_frame_does_not_consume_a_partial_frame() {
+        let payload = b"hello".to_vec();
+        let mut wire = Vec::new();
+        frame::write_frame(&mut wire, &payload, None).unwrap();
+
+        // 只给前 3 字节：应该返回 None，而且缓冲区一个字节都不能少
+        let mut buf = wire[..3].to_vec();
+        assert!(frame::take_frame(&mut buf, None).unwrap().is_none());
+        assert_eq!(buf, wire[..3], "半帧不能被消费");
+
+        // 补全后能取出来
+        buf.extend_from_slice(&wire[3..]);
+        assert_eq!(frame::take_frame(&mut buf, None).unwrap().unwrap(), payload);
+        assert!(buf.is_empty(), "取完帧后缓冲应该清空");
     }
 }

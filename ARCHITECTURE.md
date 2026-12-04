@@ -89,9 +89,19 @@ UUID(16) + name(string≤16) + properties(varint=0) + sessionId(UUID,16)
 
 ```
 section = i16 非空气数 | i16 流体数 | 方块调色板容器 | 生物群系调色板容器
+
+调色板容器（PalettedContainer$Data.write）
+  u8    bits
+  bits == 0 → VarInt 单值（没有 long 数组）
+  bits  > 0 → VarInt 调色板长度 + 每项 VarInt + long 数组（**无长度前缀**）
 ```
 
 不是「i16 + 2 字节保留」——那两个字节是流体计数，写成 0 只是碰巧对。
+
+★ long 数组用 `writeFixedSizeLongArray`，个数由 `bits` 和容量算出来，**不能**写成
+「VarInt 个数 + long 数组」。多写一个 VarInt 会让客户端把长度当成第一个 long 的低位，
+整段错位（症状：`IndexOutOfBoundsException: readerIndex(2245) + length(2) exceeds writerIndex(2246)`
+落在 `LevelChunkSection.read`）。
 
 下发必须是三段式（对齐 `PlayerChunkSender.sendNextChunks`）：
 
