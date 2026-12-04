@@ -24,7 +24,7 @@
 >
 > **2026-12-03 追加**：光照改成**跨区块**了 —— 生成时向四周外扩一格
 > （`compute_sky_light_region(pad = 1)`），贴边/角上的改动会连带刷新邻居区块，
-> 改完立刻补发 `light_update`（0x2F）。代价 +6%（release 2.06 → 2.19 ms/块）。
+> 改完立刻补发 `light_update`（0x30）。代价 +6%（release 2.06 → 2.19 ms/块）。
 > 剩余限制：只外扩一格，「邻居靠边那一列自己也是横向照亮的」那种情况仍会偏暗。
 >
 > 下文保留原样，作为问题诊断过程的记录 —— 里面每个结论都是可复现的。
@@ -311,6 +311,8 @@ cd F:/luolingy/rust-mc/engine
 | `IEventBus` 写成 class | `VerifyError` | 必须是 **interface**（`INVOKEINTERFACE` vs `INVOKECLASS`） |
 | 类加载器懒加载 | 提前关模组 jar → 崩 | 不能提前关闭 jar |
 | `BitSet.toLongArray()` 有裁剪 | 光照掩码长度对不上 | 尾部全 0 的 long 要裁掉 |
+| **bundle 分隔符不是 `addPacket` 注册的** | 客户端把 `level_chunk_with_light` 当 `keep_alive`、把 `login` 当 `light_update`（报 `LongArray with size 114 is bigger than allowed 6`） | `clientbound/play` 的 id 0 是 `ClientboundBundleDelimiterPacket`，由 `ProtocolInfoBuilder.withBundlePacket` 占住。只扫 `addPacket` 会整表左移一位。**服务端方向没有这个包** |
+| 组件在线上是 NBT 不是 JSON | `Invalid tag id: 72`（72 就是 `{` 后面的长度字节） | `ComponentSerialization.STREAM_CODEC` 走 `writeNbt`：`0A` + compound；字符串是 **u16 长度**，不是 VarInt |
 | 光照衰减 | 数值偏大 | 是 `1 + opacity`，不是 `max(1, opacity)` |
 | Java 方块 ID 与 Rust 漂移 | `bedrock` Java=5 vs 官方 85 | 由 `gen-java-blocks.mjs` 派生，`build.sh` 里 `--check` 拦住 |
 | 环境变量 | `cargo` 找不到 | `export PATH="/f/cache/cargo/bin:$PATH"` |

@@ -203,14 +203,17 @@ pub struct WorldStore {
 | `set_creative_mode_slot` (0x38) | 创造模式改物品，`short` 槽位 + `ItemStack` |
 | `use_item_on` (0x42) | 右击方块 |
 
+> 服务端方向的 id 表**没有** bundle 分隔符，和客户端方向不对称 ——
+> 别拿「两个方向一起 +1」去改，会正好改错一半。
+
 创造模式的槽位号用的是 `InventoryMenu` 下标：`36..=44` 才是快捷栏 `0..=8`。
 直接把 36 当 0 用会写错格子。
 
 物品 → 方块状态的映射来自 `generated_items.rs`（1054 个 `BlockItem`），
 新方块落在「被点击方块 + 被点击面」上，且只有目标格是空气时才放得下。
 
-发物品用的是 `set_player_inventory`（0x6B，单槽）而不是 `container_set_content`
-（0x11，整份）—— 后者要按 `InventoryMenu` 的 46 格布局整份重发，布局记错客户端背包就全乱。
+发物品用的是 `set_player_inventory`（0x6C，单槽）而不是 `container_set_content`
+（0x12，整份）—— 后者要按 `InventoryMenu` 的 46 格布局整份重发，布局记错客户端背包就全乱。
 
 `ItemStack` 的线上格式（`ItemStack.createOptionalStreamCodec` 反汇编）：
 `count(VarInt) | item(VarInt) | added(VarInt) | removed(VarInt)`，`count == 0` 即空。

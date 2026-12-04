@@ -12,7 +12,7 @@ use alloy_core::{ChunkPos, Direction, Uuid};
 use alloy_proto::packets::config as cfg;
 use alloy_proto::packets::play::{self as playpkt, ItemStack, SpawnInfo};
 use alloy_proto::packets::{login as loginpkt, status};
-use alloy_proto::{ids, Flow, Stage, Writer};
+use alloy_proto::{ids, nbt, Flow, Stage, Writer};
 
 use crate::conn::{describe_error, describe_packet, Connection};
 use crate::lobby::{PeerInfo, PlayerRegistry};
@@ -478,7 +478,7 @@ fn announce_leave(registry: &Arc<PlayerRegistry>, me: &PeerInfo, log: LogLevel) 
     let mut w = Writer::new();
     playpkt::write_system_chat(
         &mut w,
-        &format!(r#"{{"text":"{} 离开了游戏","color":"yellow"}}"#, me.name),
+        &nbt::text_component(&format!("{} 离开了游戏", me.name), Some("yellow")),
         false,
     );
     registry.broadcast(w.into_vec());

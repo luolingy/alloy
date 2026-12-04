@@ -49,11 +49,26 @@ impl<S: Read + Write> Connection<S> {
 
     /// 读一个包体（已解压、去长度前缀）。
     pub fn read_packet(&mut self) -> Result<Vec<u8>> {
-        frame::read_frame(&mut self.stream, self.compression)
+        let body = frame::read_frame(&mut self.stream, self.compression)?;
+        if trace_enabled() {
+            eprintln!(
+                "[trace] <- {} len={}",
+                describe_packet(self.stage, Flow::Serverbound, &body),
+                body.len()
+            );
+        }
+        Ok(body)
     }
 
     /// 写一个包体。
     pub fn write_packet(&mut self, payload: &[u8]) -> Result<()> {
+        if trace_enabled() {
+            eprintln!(
+                "[trace] -> {} len={}",
+                describe_packet(self.stage, Flow::Clientbound, payload),
+                payload.len()
+            );
+        }
         frame::write_frame(&mut self.stream, payload, self.compression)
     }
 
@@ -65,6 +80,13 @@ impl<S: Read + Write> Connection<S> {
     pub fn stream_mut(&mut self) -> &mut S {
         &mut self.stream
     }
+}
+
+/// 是否打印逐包追踪（`ALLOY_TRACE=1` 时开启，排查线上字节问题时用）。
+fn trace_enabled() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ALLOY_TRACE").is_ok_and(|v| v == "1"))
 }
 
 /// 包名（日志用）：把 id 翻译成 `阶段/方向:名字`。
@@ -149,14 +171,14 @@ mod tests {
         let s = describe_packet(Stage::Login, Flow::Clientbound, &[0x02, 0x00]);
         assert!(s.contains("clientbound_login_finished"), "实际: {s}");
 
-        let s = describe_packet(Stage::Play, Flow::Clientbound, &[0x2C]);
+        let s = describe_packet(Stage::Play, Flow::Clientbound, &[0x2D]);
         assert!(s.contains("clientbound_level_chunk_with_light"), "实际: {s}");
     }
 
     #[test]
     fn describe_packet_handles_empty_and_unknown() {
         assert!(describe_packet(Stage::Play, Flow::Clientbound, &[]).contains("空"));
-        // 141 不在 play clientbound 表里（最大 139），用两字节 VarInt 表示
+        // 141 不在 play clientbound 表里（最大 140），用两字节 VarInt 表示
         let s = describe_packet(Stage::Play, Flow::Clientbound, &[0x8D, 0x01]);
         assert!(s.contains("未知"), "实际: {s}");
     }

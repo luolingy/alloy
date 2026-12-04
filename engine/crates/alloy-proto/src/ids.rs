@@ -40,37 +40,43 @@ pub const ID_SB_CFG_PONG: i32 = 0x05;
 pub const ID_SB_CFG_SELECT_KNOWN_PACKS: i32 = 0x07;
 
 // ---- play / clientbound ----
-pub const ID_PLAY_ADD_ENTITY: i32 = 0x00;
-pub const ID_PLAY_BLOCK_UPDATE: i32 = 0x07;
-pub const ID_PLAY_CHUNK_BATCH_FINISHED: i32 = 0x0A;
-pub const ID_PLAY_CHUNK_BATCH_START: i32 = 0x0B;
-pub const ID_PLAY_CONTAINER_SET_CONTENT: i32 = 0x11;
-pub const ID_PLAY_SET_PLAYER_INVENTORY: i32 = 0x6B;
-pub const ID_PLAY_FORGET_LEVEL_CHUNK: i32 = 0x24;
-pub const ID_PLAY_MOVE_ENTITY_POS: i32 = 0x34;
-pub const ID_PLAY_MOVE_ENTITY_POS_ROT: i32 = 0x35;
-pub const ID_PLAY_MOVE_ENTITY_ROT: i32 = 0x37;
-pub const ID_PLAY_PLAYER_INFO_REMOVE: i32 = 0x44;
-pub const ID_PLAY_PLAYER_INFO_UPDATE: i32 = 0x45;
-pub const ID_PLAY_REMOVE_ENTITIES: i32 = 0x4C;
-pub const ID_PLAY_ROTATE_HEAD: i32 = 0x52;
-pub const ID_PLAY_TELEPORT_ENTITY: i32 = 0x7C;
-pub const ID_PLAY_KEEP_ALIVE: i32 = 0x2B;
-pub const ID_PLAY_LEVEL_CHUNK_WITH_LIGHT: i32 = 0x2C;
+//
+// ★ id 0 是 `clientbound_bundle_delimiter`。它不是 addPacket 注册的，而是
+// `ProtocolInfoBuilder.withBundlePacket(...)` 占住的，所以从 addPacket 序列
+// 直接数出来的表会整体左移一位 —— 症状是客户端把 `level_chunk_with_light`
+// 当 `keep_alive` 解、把 `login` 当 `light_update` 解（报 LongArray 长度越界）。
+pub const ID_PLAY_BUNDLE_DELIMITER: i32 = 0x00;
+pub const ID_PLAY_ADD_ENTITY: i32 = 0x01;
+pub const ID_PLAY_BLOCK_UPDATE: i32 = 0x08;
+pub const ID_PLAY_CHUNK_BATCH_FINISHED: i32 = 0x0B;
+pub const ID_PLAY_CHUNK_BATCH_START: i32 = 0x0C;
+pub const ID_PLAY_CONTAINER_SET_CONTENT: i32 = 0x12;
+pub const ID_PLAY_SET_PLAYER_INVENTORY: i32 = 0x6C;
+pub const ID_PLAY_FORGET_LEVEL_CHUNK: i32 = 0x25;
+pub const ID_PLAY_MOVE_ENTITY_POS: i32 = 0x35;
+pub const ID_PLAY_MOVE_ENTITY_POS_ROT: i32 = 0x36;
+pub const ID_PLAY_MOVE_ENTITY_ROT: i32 = 0x38;
+pub const ID_PLAY_PLAYER_INFO_REMOVE: i32 = 0x45;
+pub const ID_PLAY_PLAYER_INFO_UPDATE: i32 = 0x46;
+pub const ID_PLAY_REMOVE_ENTITIES: i32 = 0x4D;
+pub const ID_PLAY_ROTATE_HEAD: i32 = 0x53;
+pub const ID_PLAY_TELEPORT_ENTITY: i32 = 0x7D;
+pub const ID_PLAY_KEEP_ALIVE: i32 = 0x2C;
+pub const ID_PLAY_LEVEL_CHUNK_WITH_LIGHT: i32 = 0x2D;
 /// 改方块后单独补发光照（`clientbound/light_update`）。
-pub const ID_PLAY_LIGHT_UPDATE: i32 = 0x2F;
-pub const ID_PLAY_LOGIN: i32 = 0x30;
-pub const ID_PLAY_GAME_EVENT: i32 = 0x25;
-pub const ID_PLAY_DISCONNECT: i32 = 0x1F;
-pub const ID_PLAY_PLAYER_ABILITIES: i32 = 0x3F;
-pub const ID_PLAY_PLAYER_POSITION: i32 = 0x47;
-pub const ID_PLAY_SET_CHUNK_CACHE_CENTER: i32 = 0x5D;
-pub const ID_PLAY_SET_CHUNK_CACHE_RADIUS: i32 = 0x5E;
-pub const ID_PLAY_SET_DEFAULT_SPAWN_POSITION: i32 = 0x60;
-pub const ID_PLAY_SET_HELD_SLOT: i32 = 0x68;
-pub const ID_PLAY_SET_TIME: i32 = 0x70;
-pub const ID_PLAY_SYSTEM_CHAT: i32 = 0x78;
-pub const ID_PLAY_UPDATE_TAGS: i32 = 0x85;
+pub const ID_PLAY_LIGHT_UPDATE: i32 = 0x30;
+pub const ID_PLAY_LOGIN: i32 = 0x31;
+pub const ID_PLAY_GAME_EVENT: i32 = 0x26;
+pub const ID_PLAY_DISCONNECT: i32 = 0x20;
+pub const ID_PLAY_PLAYER_ABILITIES: i32 = 0x40;
+pub const ID_PLAY_PLAYER_POSITION: i32 = 0x48;
+pub const ID_PLAY_SET_CHUNK_CACHE_CENTER: i32 = 0x5E;
+pub const ID_PLAY_SET_CHUNK_CACHE_RADIUS: i32 = 0x5F;
+pub const ID_PLAY_SET_DEFAULT_SPAWN_POSITION: i32 = 0x61;
+pub const ID_PLAY_SET_HELD_SLOT: i32 = 0x69;
+pub const ID_PLAY_SET_TIME: i32 = 0x71;
+pub const ID_PLAY_SYSTEM_CHAT: i32 = 0x79;
+pub const ID_PLAY_UPDATE_TAGS: i32 = 0x86;
 
 // ---- play / serverbound ----
 pub const ID_SB_PLAY_ACCEPT_TELEPORTATION: i32 = 0x00;

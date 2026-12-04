@@ -11,7 +11,7 @@
 // 依赖 javap（JDK 21+）。
 
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -44,18 +44,20 @@ function dump(javap, classpath, cls) {
 // 从 javap 输出里抓 "private static void lambda$static$N(...)" 方法体
 function methodBodies(text) {
   const out = [];
-  const lines = text.split(/\r?\n/);
   let cur = null;
-  for (const line of lines) {
+  for (const line of text.split(/\r?\n/)) {
     const m = /^\s{2}(?:private|public|static).*\b(lambda\$static\$\d+)\(/.exec(line);
     if (m) {
       cur = { name: m[1], body: [] };
       out.push(cur);
       continue;
     }
-    if (/^\s{2}\S/.test(line) && !/^\s{2,}/.test(line)) {
-      // 顶层成员声明，结束上一个方法体
-      if (cur && !/^\s{2}\S.*\(.*\);\s*$/.test(line)) cur = null;
+    // javap 里「成员声明」是两格缩进、「字节码」是四格以上。
+    // 遇到别的成员就把当前方法体关掉，否则最后一个 lambda 会把 static{}
+    // 和后续所有成员的行都吞进来，flowOf 就会看到两个方向的字段名而返回 null。
+    if (/^ {2}\S/.test(line)) {
+      cur = null;
+      continue;
     }
     if (cur) cur.body.push(line);
   }
@@ -71,6 +73,14 @@ function packetsInBody(body) {
   while ((m = re.exec(text))) {
     pkts.push(m[1].replace(/\//g, '.'));
   }
+  // ★ 坑：bundler 的分隔符包（ClientboundBundleDelimiterPacket）不是用 addPacket
+  // 注册的，而是 ProtocolInfoBuilder.withBundlePacket(...) 悄悄占了 **id 0**。
+  // 只扫 addPacket 会整张表左移一位 —— 症状是客户端把 level_chunk_with_light
+  // 当 keep_alive 解、把 login 当 light_update 解（报 LongArray size 越界）。
+  if (/withBundlePacket/.test(text)) {
+    const d = /class\s+(net\/minecraft\/network\/protocol\/[\w/$]*BundleDelimiterPacket)/.exec(text);
+    if (d) pkts.unshift(d[1].replace(/\//g, '.'));
+  }
   return pkts;
 }
 
@@ -80,6 +90,50 @@ function flowOf(body) {
   if (/CLIENTBOUND_/.test(text) && !/SERVERBOUND_/.test(text)) return 'clientbound';
   if (/SERVERBOUND_/.test(text) && !/CLIENTBOUND_/.test(text)) return 'serverbound';
   return null;
+}
+
+// 判断 jar 里有没有某个条目（`unzip -Z1` 只列名字，不落盘）。
+function hasEntry(jar, pattern) {
+  try {
+    const out = execFileSync('unzip', ['-Z1', jar, pattern], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    return out.trim().length > 0;
+  } catch {
+    return false;
+  }
+}
+
+// 找到真正装着协议类的 jar。
+//
+// ★ 坑：官方 server jar 是 **bundler**：外层只有 4 个 net/minecraft/bundler/*.class，
+// 真正的游戏类在 META-INF/versions/<ver>/server-<ver>.jar 里，得再解一层。
+// 只解这一个文件（25MB），不要整包解 —— 几千个小文件被杀软逐个扫描会挂几分钟。
+function resolveClassJar(jar, tmp) {
+  if (hasEntry(jar, 'net/minecraft/network/protocol/game/GameProtocols.class')) return jar;
+
+  // unzip 的 `*` 不跨 `/`，内嵌 jar 要写两级通配符。
+  execFileSync('unzip', ['-q', '-o', jar, 'META-INF/versions/*/*'], { cwd: tmp, stdio: 'ignore' });
+  const versions = join(tmp, 'META-INF', 'versions');
+  if (!existsSync(versions)) throw new Error(`jar 里既没有协议类也没有内嵌 server jar：${jar}`);
+  const inner = [];
+  for (const ver of readdirSync(versions)) {
+    const dir = join(versions, ver);
+    if (!statSync(dir).isDirectory()) continue;
+    for (const f of readdirSync(dir)) if (f.endsWith('.jar')) inner.push(join(dir, f));
+  }
+  if (inner.length === 0) throw new Error(`jar 里既没有协议类也没有内嵌 server jar：${jar}`);
+  return inner[0];
+}
+
+// 只解某个阶段的 *Protocols*.class —— javap 反汇编不需要依赖类。
+function extractStage(classJar, pkg, tmp) {
+  execFileSync(
+    'unzip',
+    ['-q', '-o', classJar, `net/minecraft/network/protocol/${pkg}/*Protocols*.class`],
+    { cwd: tmp, stdio: 'ignore' },
+  );
 }
 
 function main() {
@@ -94,21 +148,14 @@ function main() {
 
   const javap = findJavap();
   const tmp = mkdtempSync(join(tmpdir(), 'alloy-probe-'));
-  try {
-    execFileSync(join(process.env.JAVA_HOME || '', 'bin', 'jar'), ['xf', jar, 'net/minecraft/network/protocol/'], {
-      cwd: tmp,
-      stdio: 'ignore',
-    });
-  } catch {
-    // JAVA_HOME 没设就退化成系统 jar
-    execFileSync('jar', ['xf', jar, 'net/minecraft/network/protocol/'], { cwd: tmp, stdio: 'ignore' });
-  }
+  const classJar = resolveClassJar(jar, tmp);
 
   const result = {};
   const wanted = stageArg === 'all' ? Object.keys(STAGES) : [stageArg];
   try {
     for (const stage of wanted) {
-      const { cls } = STAGES[stage];
+      const { cls, pkg } = STAGES[stage];
+      extractStage(classJar, pkg, tmp);
       const text = dump(javap, tmp, cls);
       const tables = { clientbound: [], serverbound: [] };
       for (const mb of methodBodies(text)) {

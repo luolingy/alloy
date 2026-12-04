@@ -158,10 +158,34 @@ pub fn decode_frame_body(body: &[u8], threshold: Option<u32>) -> Result<Vec<u8>>
 /// 写一帧到 writer。
 pub fn write_frame<W: Write>(w: &mut W, payload: &[u8], threshold: Option<u32>) -> Result<()> {
     let body = encode_frame_body(payload, threshold)?;
-    w.write_all(&encode_varint(body.len() as i32))?;
+    let prefix = encode_varint(body.len() as i32);
+    if let Some(mut dump) = wire_dump() {
+        let line = format!("{} {} {}\n", prefix.len(), body.len(), payload.len());
+        use std::io::Write as _;
+        let _ = dump.write_all(line.as_bytes());
+        let _ = dump.write_all(&prefix);
+        let _ = dump.write_all(&body);
+    }
+    w.write_all(&prefix)?;
     w.write_all(&body)?;
     w.flush()?;
     Ok(())
+}
+
+/// 调试用：把写出去的原始帧（长度前缀 + 帧体）追加到一个文件。
+///
+/// `ALLOY_WIRE_DUMP=<path>` 时开启。排查「客户端解码失败但我们自己读得通」的问题：
+/// 我们自己写、自己读是自洽的，只有把字节抓下来按 Java 的规则重放才知道差在哪。
+fn wire_dump() -> Option<std::fs::File> {
+    use std::sync::{Mutex, OnceLock};
+    static FILE: OnceLock<Mutex<Option<std::fs::File>>> = OnceLock::new();
+    let slot = FILE.get_or_init(|| {
+        let file = std::env::var("ALLOY_WIRE_DUMP")
+            .ok()
+            .and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
+        Mutex::new(file)
+    });
+    slot.lock().ok().and_then(|f| f.as_ref().and_then(|f| f.try_clone().ok()))
 }
 
 /// 从 reader 读一帧（返回包体）。

@@ -17,6 +17,7 @@ use crate::ids::{
     ID_PLAY_SET_CHUNK_CACHE_RADIUS, ID_PLAY_SET_DEFAULT_SPAWN_POSITION, ID_PLAY_SET_HELD_SLOT,
     ID_PLAY_SET_PLAYER_INVENTORY, ID_PLAY_SET_TIME, ID_PLAY_SYSTEM_CHAT, ID_PLAY_TELEPORT_ENTITY,
 };
+use crate::nbt::{self, Tag};
 use crate::writer::Writer;
 
 /// 把角度（度）压成 1 字节，与 `Mth.packDegrees` 一致：`(byte)(deg * 256 / 360)`。
@@ -94,7 +95,7 @@ impl SpawnInfo {
     }
 }
 
-/// `clientbound/login`（0x30）：进入世界的第一个包。
+/// `clientbound/login`（0x31）：进入世界的第一个包。
 #[allow(clippy::too_many_arguments)]
 pub fn write_login(
     w: &mut Writer,
@@ -239,16 +240,22 @@ pub fn write_keep_alive(w: &mut Writer, id: i64) {
     w.i64(id);
 }
 
-/// `clientbound/disconnect`（0x1F）。
-pub fn write_disconnect(w: &mut Writer, json: &str) {
+/// `clientbound/disconnect`（0x20）。
+///
+/// 断开原因也是 **NBT 组件**，不是 JSON 字符串。
+pub fn write_disconnect(w: &mut Writer, reason: &Tag) {
     w.varint(ID_PLAY_DISCONNECT);
-    w.string(json);
+    nbt::write_network_nbt(w, reason);
 }
 
-/// `clientbound/system_chat`（0x78）：JSON 组件 + overlay 标记。
-pub fn write_system_chat(w: &mut Writer, json: &str, overlay: bool) {
+/// `clientbound/system_chat`（0x79）：NBT 组件 + overlay 标记。
+///
+/// 26.2 的 `Component` 走 `ComponentSerialization.STREAM_CODEC`，
+/// 线上是 `FriendlyByteBuf.writeNbt` 的格式。写成 JSON 字符串客户端会报
+/// `Invalid tag id: 72`（`{` 后面的长度字节被当成 tag id）。
+pub fn write_system_chat(w: &mut Writer, component: &Tag, overlay: bool) {
     w.varint(ID_PLAY_SYSTEM_CHAT);
-    w.string(json);
+    nbt::write_network_nbt(w, component);
     w.bool(overlay);
 }
 
@@ -511,33 +518,13 @@ pub fn read_chat_message(body: &[u8]) -> Option<String> {
     r.string(256).ok()
 }
 
-/// 把任意字符串转成能塞进 JSON 组件 `text` 字段的形式。
-///
-/// 玩家名和聊天内容都来自网络，不转义就能构造出非法 JSON，
-/// 轻则客户端解析失败，重则能伪造出别的组件字段。
-pub fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 8);
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 /// 拼一条 `<名字> 内容` 的聊天组件。
-pub fn chat_component(name: &str, message: &str) -> String {
-    format!(
-        r#"{{"text":"<{}> {}"}}"#,
-        json_escape(name),
-        json_escape(message)
-    )
+///
+/// 组件走 NBT（见 [`crate::nbt`]），字符串是「u16 长度 + 字节」，
+/// 名字和聊天内容里带引号、换行、`\u0000` 都只是普通字节，
+/// 不存在「转义漏了就能伪造组件字段」的问题。
+pub fn chat_component(name: &str, message: &str) -> Tag {
+    nbt::text_component(&format!("<{name}> {message}"), None)
 }
 
 /// `clientbound/block_update`（0x07）：单个方块变化。
@@ -767,7 +754,7 @@ fn write_light_body(w: &mut Writer, light: &LightData) {
     }
 }
 
-/// `clientbound/level_chunk_with_light`（0x2C）。
+/// `clientbound/level_chunk_with_light`（0x2D）。
 ///
 /// `sections` 是已经按 1.21.5+ 格式拼好的 section 字节流：
 /// `i16 非空气数 | 2B 保留 | 方块容器 | 生物群系容器` × 24。
@@ -791,7 +778,7 @@ pub fn write_level_chunk_with_light(
     write_light_body(w, light);
 }
 
-/// `clientbound/light_update`（0x2F）：只补发一个区块的光照。
+/// `clientbound/light_update`（0x30）：只补发一个区块的光照。
 ///
 /// 反汇编确认字段序是 `VarInt x | VarInt z | LightUpdatePacketData`，
 /// 注意区块坐标是 **VarInt**（不是整块包里的 i32），后面那段与整块包完全一致。
@@ -982,9 +969,12 @@ mod tests {
     #[test]
     fn system_chat_has_overlay_flag() {
         let mut w = Writer::new();
-        write_system_chat(&mut w, r#"{"text":"hi"}"#, true);
+        write_system_chat(&mut w, &nbt::text_component("hi", None), true);
         let bytes = w.into_vec();
         assert_eq!(*bytes.last().unwrap(), 1);
+        // 组件段是 NBT 而不是 JSON 字符串：id 后面紧跟 compound 的 0x0A
+        assert_eq!(bytes[0], 0x79);
+        assert_eq!(bytes[1], 0x0a);
     }
 
     // ---------- 多玩家同步 ----------
@@ -1202,34 +1192,32 @@ mod tests {
     }
 
     #[test]
-    fn json_escape_blocks_component_injection() {
-        // 不转义的话这段能把 text 字段提前闭合，伪造出 hoverEvent
-        let evil = r#"a","hoverEvent":{"action":"show_text","contents":"x"},"b":"#;
-        let out = json_escape(evil);
-        // 判据：转义后不该再出现「裸引号」——每个 " 前面都必须是反斜杠
-        let chars: Vec<char> = out.chars().collect();
-        for (i, c) in chars.iter().enumerate() {
-            if *c == '"' {
-                assert!(
-                    i > 0 && chars[i - 1] == '\\',
-                    "出现裸引号，JSON 会被提前闭合：{out}"
-                );
-            }
-        }
-
-        assert_eq!(json_escape("a\"b"), "a\\\"b");
-        assert_eq!(json_escape("a\\b"), "a\\\\b");
-        assert_eq!(json_escape("a\nb"), "a\\nb");
-        assert_eq!(json_escape("\u{1}"), "\\u0001");
-        assert_eq!(json_escape("合金"), "合金", "非 ASCII 原样保留");
+    fn chat_component_is_an_nbt_compound() {
+        let Tag::Compound(entries) = chat_component("Alice", "hi") else {
+            panic!("聊天组件必须是 compound");
+        };
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, "text");
+        assert_eq!(entries[0].1, Tag::str("<Alice> hi"));
     }
 
     #[test]
-    fn chat_component_shape() {
-        assert_eq!(
-            chat_component("Alice", "hi"),
-            r#"{"text":"<Alice> hi"}"#
-        );
+    fn chat_text_needs_no_escaping() {
+        // 以前走 JSON 时这段能提前闭合 text 字段伪造 hoverEvent；
+        // 现在字符串是「u16 长度 + 字节」，引号只是普通字节。
+        let evil = r#"a","hoverEvent":{"action":"show_text","contents":"x"},"b":"#;
+        let mut w = Writer::new();
+        write_system_chat(&mut w, &chat_component(evil, evil), false);
+        let bytes = w.as_slice();
+        // 0x79 | 0A | 08 0004 "text" | u16 len + 原文 | 00 | 00(overlay)
+        assert_eq!(bytes[0], 0x79);
+        assert_eq!(bytes[1], 0x0a);
+        assert_eq!(&bytes[2..3], &[0x08]);
+        let len = u16::from_be_bytes([bytes[9], bytes[10]]) as usize;
+        let expect = format!("<{evil}> {evil}");
+        assert_eq!(len, expect.len());
+        assert_eq!(&bytes[11..11 + len], expect.as_bytes());
+        assert_eq!(&bytes[11 + len..], &[0x00, 0x00], "compound 结尾 + overlay=false");
     }
 
     #[test]

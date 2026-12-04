@@ -31,6 +31,12 @@ echo "==== 1/4 生成表一致性 ===="
 if command -v node >/dev/null 2>&1; then
   node "$ROOT/tools/mcdata/gen-blocks.mjs" --check
   node "$ROOT/tools/mcdata/gen-items.mjs" --check
+  # 包表也能校验，但要官方 server jar。设了 ALLOY_SERVER_JAR 才跑。
+  if [ -n "${ALLOY_SERVER_JAR:-}" ]; then
+    node "$ROOT/tools/protocol-probe/gen-packets-rs.mjs" "$ALLOY_SERVER_JAR" --check
+  else
+    echo "跳过包表校验（未设置 ALLOY_SERVER_JAR）"
+  fi
 else
   echo "跳过（没找到 node）"
 fi

@@ -395,8 +395,8 @@ impl ProbeClient {
                         }
                         ids::ID_PLAY_SYSTEM_CHAT => {
                             let mut r = Reader::new(&payload[1..]);
-                            if let Ok(json) = r.string(32767) {
-                                report.chats.push(json);
+                            if let Ok(tag) = alloy_proto::nbt::read_network_nbt(&mut r) {
+                                report.chats.push(component_to_text(&tag));
                             }
                         }
                         ids::ID_PLAY_FORGET_LEVEL_CHUNK => {
@@ -559,6 +559,36 @@ impl ProbeClient {
             report.stop_reason = "正常结束".into();
         }
         Ok(report)
+    }
+}
+
+/// 把 NBT 组件摊平成一段可读文本（探针只做展示，不还原成 JSON）。
+///
+/// 26.2 的 `system_chat` 带的是 NBT 组件而不是 JSON 字符串，
+/// 常见形态是 `{text:"…", color:"…"}`。
+fn component_to_text(tag: &alloy_proto::nbt::Tag) -> String {
+    use alloy_proto::nbt::Tag;
+    match tag {
+        Tag::String(s) => s.clone(),
+        Tag::Compound(entries) => {
+            let text = entries
+                .iter()
+                .find(|(k, _)| k == "text")
+                .map(|(_, v)| component_to_text(v))
+                .unwrap_or_default();
+            let color = entries
+                .iter()
+                .find(|(k, _)| k == "color")
+                .and_then(|(_, v)| match v {
+                    Tag::String(s) => Some(s.as_str()),
+                    _ => None,
+                });
+            match color {
+                Some(c) => format!("{text} ({c})"),
+                None => text,
+            }
+        }
+        other => format!("{other:?}"),
     }
 }
 

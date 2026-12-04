@@ -12,6 +12,7 @@ use alloy_core::{BlockPos, ChunkPos, Direction, Uuid};
 use alloy_net::{run_server, LogLevel, WorldProvider};
 use alloy_proto::packets::play::{self as playpkt, GameEvent, ItemStack, SpawnInfo};
 use alloy_proto::Writer;
+use alloy_proto::nbt;
 use alloy_world::{GeneratedChunk, WorldStore};
 
 /// 进服时塞进快捷栏的方块（`minecraft:item` 注册名）。
@@ -188,7 +189,7 @@ impl WorldProvider for AlloyServer {
         let mut w = Writer::new();
         playpkt::write_system_chat(
             &mut w,
-            r#"{"text":"欢迎来到 Alloy（Rust 引擎 · MC 26.2）","color":"aqua"}"#,
+            &nbt::text_component("欢迎来到 Alloy（Rust 引擎 · MC 26.2）", Some("aqua")),
             false,
         );
         out.push(w.into_vec());
@@ -253,7 +254,7 @@ impl WorldProvider for AlloyServer {
     fn on_player_join(&self, name: &str, _uuid: Uuid) -> Vec<Vec<u8>> {        let mut w = Writer::new();
         playpkt::write_system_chat(
             &mut w,
-            &format!(r#"{{"text":"{name} 加入了游戏","color":"yellow"}}"#),
+            &nbt::text_component(&format!("{name} 加入了游戏"), Some("yellow")),
             false,
         );
         vec![w.into_vec()]
