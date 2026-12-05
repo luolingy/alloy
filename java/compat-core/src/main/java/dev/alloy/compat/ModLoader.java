@@ -66,26 +66,28 @@ public final class ModLoader {
             throw new IOException("jar 里没有任何 class：" + jar);
         }
 
+        // 判定顺序必须是「注解优先」，不能「有 fabric.mod.json 就是 Fabric」。
+        // 真实例子：JourneyMap 的 Forge 版故意塞了一个 id 为 journeymap-wrongloader
+        // 的 fabric.mod.json，就是为了让 Fabric 加载器明确拒绝它。按文件存在判定
+        // 会把 Forge 模组误判成 Fabric，然后报「没有声明入口类」——锅在加载器，不在模组。
         String loader;
         String entry;
-        if (fabricMeta != null) {
+        String forgeEntry = findAnnotatedEntry(raw, FORGE_MOD_DESC);
+        String neoEntry = findAnnotatedEntry(raw, NEOFORGE_MOD_DESC);
+        if (neoEntry != null) {
+            loader = "neoforge";
+            entry = neoEntry;
+        } else if (forgeEntry != null) {
+            loader = "forge";
+            entry = forgeEntry;
+        } else if (fabricMeta != null) {
             loader = "fabric";
             entry = parseFabricEntry(new String(fabricMeta, StandardCharsets.UTF_8));
-        } else {
-            String forgeEntry = findAnnotatedEntry(raw, FORGE_MOD_DESC);
-            String neoEntry = findAnnotatedEntry(raw, NEOFORGE_MOD_DESC);
-            if (neoEntry != null) {
-                loader = "neoforge";
-                entry = neoEntry;
-            } else if (forgeEntry != null) {
-                loader = "forge";
-                entry = forgeEntry;
-            } else {
-                throw new IOException("找不到 @Mod 入口类：" + jar);
+            if (entry == null) {
+                throw new IOException("fabric.mod.json 里没有 entrypoints.main：" + jar);
             }
-        }
-        if (entry == null) {
-            throw new IOException("模组没有声明入口类：" + jar);
+        } else {
+            throw new IOException("找不到 @Mod 入口类，也没有 fabric.mod.json：" + jar);
         }
 
         // 重映射：只改常量池 Utf8，其余字节原样
@@ -118,7 +120,9 @@ public final class ModLoader {
         } catch (ClassNotFoundException | LinkageError ex) {
             throw new IOException("入口类无法加载：" + entry + "（" + ex + "）", ex);
         }
-        if (fabricMeta != null) {
+        // 只有判定成 Fabric 时才采信 fabric.mod.json 的 id/version。
+        // 否则 JourneyMap 这种「Forge 版 + 假 fabric 元数据」会被改成 journeymap-wrongloader。
+        if ("fabric".equals(loader)) {
             String meta = new String(fabricMeta, StandardCharsets.UTF_8);
             String mid = jsonString(meta, "id");
             String mver = jsonString(meta, "version");

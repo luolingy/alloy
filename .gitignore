@@ -1,7 +1,18 @@
 target/
 target-rel/
+# engine/target 是指向仓库外的符号链接（构建缓存重定向），git 会当普通文件看待
+engine/target
 *.class
 out/
 .gradle/
 *.log
 java/build/
+
+# 真实 mod 的 jar：第三方产物，37 MB 不进版本库。
+# 复原：bash java/fetch-mods.sh
+java/mods-real/
+java/mods-play/
+java/mods-play5/
+
+# 模组兼容的交接文档：内部资料，不随仓库发布（README / TASK 里只留文字指引）
+HANDOFF.md
